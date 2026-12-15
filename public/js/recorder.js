@@ -166,7 +166,10 @@ export class MicTake {
     }
   }
 
-  /** Stop collecting and cut out exactly clip.start..clip.end (in video time). */
+  /**
+   * Stop collecting and cut out exactly clip.start..clip.end (in video time).
+   * Returns the raw sound at 24 kHz; makeTake() turns it into a finished take.
+   */
   async finish(clip) {
     // The last few milliseconds of sound are still on their way from the audio thread.
     await new Promise((r) => setTimeout(r, 120));
@@ -185,7 +188,7 @@ export class MicTake {
       out.set(data.subarray(from, to), at + from);
     }
     this.chunks = [];
-    return polish(out, sr);
+    return sr === TARGET_RATE ? out : resample(out, sr, TARGET_RATE);
   }
 
   close() {
@@ -236,9 +239,27 @@ async function resample(data, from, to) {
   }
 }
 
-/** Resample to 24 kHz, even out the volume a little, fade the edges, encode WAV. */
-async function polish(samples, rate) {
-  const data = rate === TARGET_RATE ? samples : await resample(samples, rate, TARGET_RATE);
+/**
+ * Paste a re-recorded piece into a take (both raw, 24 kHz) at sample `at`,
+ * blending 20 ms at each edge so there's no click.
+ */
+export function splice(base, piece, at) {
+  const out = Float32Array.from(base);
+  const L = Math.min(Math.round(TARGET_RATE * 0.02), piece.length >> 1);
+  for (let i = 0; i < piece.length; i++) {
+    const pos = at + i;
+    if (pos < 0 || pos >= out.length) continue;
+    let w = 1;
+    if (i < L) w = i / L;
+    else if (i >= piece.length - L) w = (piece.length - 1 - i) / L;
+    out[pos] = out[pos] * (1 - w) + piece[i] * w;
+  }
+  return out;
+}
+
+/** Even out the volume a little, fade the edges, encode WAV. Keeps the raw sound for fixes. */
+export function makeTake(raw) {
+  const data = raw;
   let peak = 0;
   for (let i = 0; i < data.length; i++) {
     const v = Math.abs(data[i]);
@@ -255,8 +276,10 @@ async function polish(samples, rate) {
     else if (i >= data.length - fade) g *= (data.length - 1 - i) / fade;
     out[i] = data[i] * g;
   }
-  return { samples: out, rate: TARGET_RATE, duration: out.length / TARGET_RATE, wav: encodeWav(out, TARGET_RATE), silent: peak < 0.01 };
+  return { samples: out, raw, rate: TARGET_RATE, duration: out.length / TARGET_RATE, wav: encodeWav(out, TARGET_RATE), silent: peak < 0.01 };
 }
+
+export const TAKE_RATE = TARGET_RATE;
 
 export function encodeWav(data, rate) {
   const buf = new ArrayBuffer(44 + data.length * 2);

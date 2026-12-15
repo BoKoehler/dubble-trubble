@@ -244,6 +244,20 @@ io.on('connection', (socket) => {
     socket.emit('state', room.snapshot());
   });
 
+  // The main screen shares where the preview is, so phones that aren't playing it
+  // can still mark lines against the right moment of the scene.
+  socket.on('clock', (p) => {
+    const { code, playerId, kind } = socket.data || {};
+    const room = rooms.get(code);
+    if (!room || !room.round || room.phase !== 'preview' || p?.roundId !== room.round.id) return;
+    if (!(kind === 'screen' || (kind === 'player' && playerId === room.hostId))) return;
+    if (limited(`clock:${socket.id}`, 12, 1000)) return;
+    const t = Number(p.t);
+    const at = Number(p.at);
+    if (!Number.isFinite(t) || !Number.isFinite(at)) return;
+    socket.to(room.channel).emit('clock', { roundId: room.round.id, playing: !!p.playing, t, at });
+  });
+
   socket.on('act', (payload, ack) => {
     const { code, playerId, kind } = socket.data || {};
     const room = rooms.get(code);

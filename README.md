@@ -6,16 +6,17 @@ A party game you run entirely from your phone. Pick a movie or TV scene, watch i
 - **Free.** No app store and no accounts. It runs in the phone's browser.
 - **Same room or remote.** One main screen (the host's phone, or any TV/laptop browser) or every phone plays the video.
 - **Two recording styles.** Take turns (you hear earlier takes while you record) or all at once.
-- **Never get lost.** While you record, the scene is muted but the original subtitles still show, so you can see exactly when each line is said. You can also do a muted practice run first.
+- **Never get lost.** While you record, the scene is muted but the original subtitles still show. A **cue track** under the video shows who talks when, and a badge on the video counts you in: *Your line in 3… 2… 1… 🎙️ YOUR LINE*.
+- **Fix just the bad bit.** After a take you see which of your lines you hit ("You hit 7 of 9"). Tap a missed line and redo only that part. It gets patched into your take.
 
 ---
 
 ## How a round works
 
 1. **Pick a scene.** The host searches YouTube in the game, picks from the scene ideas, or pastes a link. Then they trim it to 15–90 seconds and name the characters.
-2. **Watch it.** Everyone watches the clip once with the original sound so they know how it goes.
+2. **Watch it.** Everyone watches the clip once with the original sound so they know how it goes. While it plays, **hold a character's name for as long as they talk**. Everyone's marks build the cue track (it's optional, but it makes recording much easier).
 3. **Cast it.** Players tap the character(s) they want to voice. The host can shuffle roles.
-4. **Record.** The scene plays muted on your phone, with the original subtitles on, while you do your character's lines. Listen back, redo, or keep it.
+4. **Record.** The scene plays muted on your phone, with the original subtitles on, while you do your character's lines. The cue track scrolls under the video (your lines in gold, your voice drawn live), and the badge counts you in. Afterwards: see your hits, listen back, redo one part or the whole thing, or keep it. You can even reopen a saved take to fix a part while the others are still recording.
 5. **Premiere.** All the takes play together over the video (no subtitles this time). Throw emoji reactions, then on to the next scene.
 
 ---
@@ -67,6 +68,8 @@ The free quota covers about **95 searches a day**, and repeat searches are cache
 - **Video won't play?** Some YouTube owners block their videos from playing outside YouTube. The game tells you, so just pick another clip. Official "Movieclips"-style uploads usually work.
 - **No subtitles on a clip?** The game tells you ("Watch their mouths!"). Clips with a **CC** badge in search have subtitles someone added; many others have YouTube's automatic ones. Use **Practice** to watch the scene muted before your turn.
 - **Don't want the subtitles?** Untick **Show the original subtitles** on the record screen. Your phone remembers the choice.
+- **Mark the lines.** It takes one watch: each person holds the name of one or two characters while they talk. If nobody marked a character, earlier takes still show on the track (in take-turns mode), and you can mark lines during a **Practice** run too.
+- **Practice with sound.** Tap **🎧 With sound** to rehearse with the original audio. Use earbuds if someone else is recording.
 
 ---
 
@@ -102,11 +105,14 @@ public/
   js/views.js          HTML for every screen
   js/media.js          the video area: YouTube (one player with subtitles, one without) and direct video links
   js/audio.js          plays takes in sync with the video (Web Audio)
-  js/recorder.js       mic capture lined up with the video, WAV encoding
+  js/recorder.js       mic capture lined up with the video, splicing in part redos, WAV encoding
+  js/cues.js           the cue track: voice detection, scoring your lines, drawing the lanes
   js/capture-worklet.js  audio-thread mic capture with exact timing
   js/ideas.js          scene ideas + quick searches
 ```
 
 **Sync:** while you record, the game keeps comparing the audio clock to the video's position. It then cuts your take so it starts exactly at the scene's first frame. If the video stalls to buffer mid-take, the part after the stall is lined up on its own, so it stays in sync. During playback it schedules every take against the video and corrects any drift. In testing, takes landed within about 10–40 ms of the picture.
+
+**Cue track:** YouTube never lets a website hear a video's sound, so the game can't detect the original voices by itself (and downloading clips is against YouTube's rules). Instead, players mark the lines by holding a character's name while the scene plays. Each phone's mark is timed against the main screen's video clock. The track also shows when earlier takes have someone talking, detected from their recordings. Your score counts a line as hit when you're talking for a good part of it, with a little slack for being early or late.
 
 **Subtitles:** the record screen uses YouTube's own subtitles (the `cc_load_policy` player setting, plus the player's caption controls as a backup). They only show if the video has subtitles, either added by the uploader or YouTube's automatic ones.

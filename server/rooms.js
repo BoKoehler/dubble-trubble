@@ -14,6 +14,8 @@ export const LIMITS = {
   minClip: 3,
   maxClip: 180, // seconds
   maxRooms: 300,
+  maxLines: 600, // marked lines per scene
+  maxLinesEach: 250,
 };
 
 const IDLE_MS = 20 * 60 * 1000; // empty room lifetime
@@ -288,6 +290,7 @@ export class Room {
       recAt: {},
       takes: {},
       goAt: null,
+      lines: [], // { c: character id, s, e: video seconds, by: player id } marked while watching
       createdAt: Date.now(),
     };
   }
@@ -323,7 +326,8 @@ export class Room {
   maybeStartTogether() {
     const r = this.round;
     if (this.phase !== 'record' || !r || this.settings.recording !== 'together' || r.goAt) return;
-    const live = r.cast.filter((pid) => this.players.get(pid)?.connected && !['done', 'skipped'].includes(r.status[pid]));
+    // Someone fixing a take they already saved doesn't hold up the group.
+    const live = r.cast.filter((pid) => this.players.get(pid)?.connected && !['done', 'skipped'].includes(r.status[pid]) && !r.takes[pid]);
     if (live.length && live.every((pid) => r.status[pid] === 'ready')) {
       r.goAt = Date.now() + TOGETHER_COUNTDOWN_MS;
     }
@@ -465,7 +469,20 @@ export class Room {
         if (!r || !['preview', 'cast'].includes(this.phase)) return 'Roles are locked.';
         const names = sanitizeCharacters(a.characters);
         if (!names) return 'Add at least one character.';
-        r.characters = names.map((name, i) => ({ id: `c${i}`, name, playerIds: r.characters[i]?.playerIds || [] }));
+        // Match old characters by name (so removing one doesn't shift everyone's roles and lines),
+        // else by position (a rename).
+        const used = new Set();
+        const idMap = {};
+        r.characters = names.map((name, i) => {
+          let old = r.characters.find((c) => !used.has(c) && c.name === name);
+          if (!old && r.characters[i] && !used.has(r.characters[i]) && !names.includes(r.characters[i].name)) old = r.characters[i];
+          if (old) {
+            used.add(old);
+            idMap[old.id] = `c${i}`;
+          }
+          return { id: `c${i}`, name, playerIds: old?.playerIds || [] };
+        });
+        r.lines = r.lines.filter((l) => idMap[l.c]).map((l) => ({ ...l, c: idMap[l.c] }));
         break;
       }
       case 'startRecording': {
@@ -486,6 +503,11 @@ export class Room {
         if (a.roundId && a.roundId !== r.id) return null;
         if (!['waiting', 'ready', 'recording', 'review'].includes(a.status)) return 'Bad status.';
         if (r.status[playerId] === 'skipped') return 'The host skipped you for this scene.';
+        // Reopening a saved take to fix it waits while someone else is mid-take (their mic would hear you).
+        if (r.status[playerId] === 'done' && a.status !== 'waiting' && this.settings.recording === 'turns') {
+          const busy = r.cast.find((pid) => pid !== playerId && ['ready', 'recording'].includes(r.status[pid]));
+          if (busy) return `Wait until ${this.players.get(busy)?.name || 'they'} finishes recording.`;
+        }
         // Backing out of a redo keeps the take that was already saved.
         r.status[playerId] = a.status === 'waiting' && r.takes[playerId] ? 'done' : a.status;
         if (a.status === 'recording') r.recAt[playerId] = Date.now();
@@ -571,6 +593,25 @@ export class Room {
         this.picking = false;
         break;
       }
+      case 'mark': {
+        // "This character is talking from s to e", marked by holding their name while watching.
+        if (!r || !['preview', 'cast', 'record'].includes(this.phase)) return null;
+        const c = r.characters.find((x) => x.id === a.c);
+        if (!c) return null;
+        const s = Math.max(r.clip.start, num(a.s));
+        const e = Math.min(r.clip.end, num(a.e));
+        if (!Number.isFinite(s) || !Number.isFinite(e) || e - s < 0.1 || e - s > 30) return null;
+        if (r.lines.length >= LIMITS.maxLines || r.lines.filter((l) => l.by === playerId).length >= LIMITS.maxLinesEach) {
+          return 'That scene has a lot of marked lines already. Clear yours to start over.';
+        }
+        r.lines.push({ c: c.id, s, e, by: playerId });
+        break;
+      }
+      case 'clearMarks': {
+        if (!r) return null;
+        r.lines = r.lines.filter((l) => l.by !== playerId);
+        break;
+      }
       case 'react': {
         const now = Date.now();
         player.reacts = player.reacts.filter((t) => now - t < 3000);
@@ -609,6 +650,7 @@ export class Room {
       recAt: r.recAt,
       takes,
       goAt: r.goAt,
+      lines: r.lines,
     };
   }
 

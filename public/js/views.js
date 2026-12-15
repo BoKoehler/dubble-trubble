@@ -367,8 +367,7 @@ function preview(S, d) {
         : `<div class="look-up">📺<b>Watch it on the main screen</b><span>Listen to who says what.</span></div>
            ${btn('Watch on my phone instead', 'watch-here', { cls: 'ghost small' })}`
     }
-    <h3>Who's in it</h3>
-    ${characterChips(round, r)}
+    ${d.pid ? markPanel(S, d, round) : `<h3>Who's in it</h3>${characterChips(round, r)}`}
     <div class="cta">
       ${
         d.isHost
@@ -381,6 +380,108 @@ function preview(S, d) {
             : btn('✓ Got it', 'watched', { cls: 'primary big' })
       }
     </div>`;
+}
+
+// ---------------------------------------------------------------- cue track
+
+const strip = (mode) => `<canvas id="cue-strip" class="cue-strip" data-mode="${mode}" role="img" aria-label="Cue track: who talks when"></canvas>`;
+const cueNext = (mode = 'live') => `<p id="cue-next" class="cue-next" data-live="1" data-mode="${mode}"></p>`;
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+/** One big button per character: hold it down for as long as they talk. */
+function holders(S, round) {
+  const lanes = S.cue?.lanes || [];
+  return `<div class="holders">${round.characters
+    .map((c) => {
+      const ln = lanes.find((l) => l.id === c.id);
+      const n = ln ? ln.segs.length : 0;
+      return `<button type="button" class="hold ${S.hold?.c === c.id ? 'holding' : ''}" data-hold="${esc(c.id)}" style="--c:${esc(ln?.color || '#8a7f74')}">
+        <b>${esc(c.name)}</b><small>${n ? plural(n, 'line') : 'hold while they talk'}</small></button>`;
+    })
+    .join('')}</div>`;
+}
+
+function markPanel(S, d, round, { intro = true } = {}) {
+  const mine = round.lines.filter((l) => l.by === d.pid).length;
+  return `<div class="marking">
+    ${
+      intro
+        ? `<h3>Mark who talks when <small>optional, but it really helps</small></h3>
+           <p class="hint">While the scene plays, <b>hold a character's name for as long as they talk</b>. Everyone's marks add up into a cue track that counts you in while you record.</p>`
+        : ''
+    }
+    ${strip('mark')}
+    ${cueNext('mark')}
+    ${holders(S, round)}
+    ${mine ? btn(`Clear my ${plural(mine, 'mark')}`, 'clear-marks', { cls: 'link quiet' }) : ''}
+  </div>`;
+}
+
+/** Before recording: how many of your lines are marked, and the whole track. */
+function cueSummary(S, d, round) {
+  const cue = S.cue;
+  if (!cue || S.ui.practice) return '';
+  const roles = esc(rolesText(round, d.pid));
+  if (!cue.anyLines) {
+    return `<p class="cue-sum">💡 No lines marked yet. Tap <b>Practice</b> and hold your character's name whenever they talk. You'll get a cue track that counts you in.</p>`;
+  }
+  const first = cue.myLines[0];
+  const text = first
+    ? `🎯 <b>${plural(cue.myLines.length, 'line')}</b> marked for ${roles}. Your first one is at <b>${fmt(Math.round(first[0] - round.clip.start))}</b>.`
+    : `Nobody marked ${roles}'s lines yet, but you can see when everyone else talks.`;
+  return `<p class="cue-sum">${text}</p>${strip('live')}`;
+}
+
+function scoreLine(S, round, d) {
+  const sc = S.cue?.score;
+  const take = S.rec.take;
+  if (take?.silent) return `<p class="score warn">🔇 We barely heard you. Is your mic blocked? Tap <b>Listen back</b> to check.</p>`;
+  if (!sc) return `<p class="score">Your voice is drawn under the track. Tap any spot to redo just that part.</p>`;
+  const roles = esc(rolesText(round, d.pid));
+  if (sc.hit === sc.total) return `<p class="score good">🎯 You hit <b>all ${sc.total}</b> of ${roles}'s lines. Nailed it!</p>`;
+  return `<p class="score">🎯 You hit <b>${sc.hit} of ${sc.total}</b> lines for ${roles}. Missed ones are outlined in red. Tap one to redo just that part.</p>`;
+}
+
+function reviewCard(S, d, round) {
+  const rec = S.rec;
+  const start = round.clip.start;
+  const sel = S.ui.sel;
+  const listening = rec.state === 'listening';
+  const missed = S.cue?.score?.missed || [];
+  return `<div class="rec-card"><b>${rec.fixing ? 'Fix your take' : 'How was it?'}</b>
+    ${scoreLine(S, round, d)}
+    ${strip('review')}
+    ${
+      missed.length
+        ? `<div class="missed"><span>Missed:</span>${missed
+            .slice(0, 10)
+            .map((m) => btn(`↺ ${fmt(Math.round(m.s - start))}`, 'sel-line', { cls: 'mini ghost', arg: `${m.s}:${m.e}` }))
+            .join('')}</div>`
+        : ''
+    }
+    ${
+      sel
+        ? `<div class="sel-bar"><span>Part <b>${fmt(sel.s - start, true)}–${fmt(sel.e - start, true)}</b></span>
+            <div class="row">
+              ${listening ? btn('■ Stop', 'rec-stop-listen', { cls: 'grow small' }) : btn('▶ Play part', 'rec-listen-part', { cls: 'grow small' })}
+              ${btn('↺ Redo this part', 'rec-punch', { cls: 'primary grow small', disabled: listening })}
+              ${btn('✕', 'sel-clear', { cls: 'mini ghost', attrs: 'aria-label="Clear selection"' })}
+            </div></div>`
+        : '<p class="hint small center">Tap the track to pick a part to redo.</p>'
+    }
+    <div class="row">
+      ${listening && !sel ? btn('■ Stop', 'rec-stop-listen', { cls: 'grow' }) : btn('▶ Listen back', 'rec-listen', { cls: 'grow', disabled: listening })}
+      ${btn('↺ Redo all', 'rec-redo', { cls: 'ghost grow' })}
+    </div>
+    ${btn(rec.fixing ? '✓ Save the fixed take' : '✓ Use this take', 'rec-keep', { cls: 'primary big' })}
+    ${rec.fixing ? btn('Keep my saved take', 'rec-keep-saved', { cls: 'link quiet' }) : ''}</div>`;
+}
+
+/** In take-turns mode, someone else being mid-take means you can't reopen yours yet. */
+function someoneElseRecording(S, d) {
+  const r = S.room;
+  const round = r.round;
+  return r.settings.recording === 'turns' && round.cast.some((pid) => pid !== d.pid && ['ready', 'recording'].includes(round.status[pid]));
 }
 
 // ---------------------------------------------------------------- cast
@@ -465,12 +566,17 @@ function captionNote(S, round) {
   return '';
 }
 
-function practice(S, round) {
+function practice(S, d, round) {
   if (S.ui.practice) {
-    return `<div class="practice">${btn('■ Stop practice', 'stop-practice', { cls: 'ghost small' })}${captionNote(S, round)}</div>`;
+    return `<div class="practice on">
+      <div class="row">${btn('■ Stop practice', 'stop-practice', { cls: 'ghost small' })}<span class="hint">${S.ui.practiceSound ? '🎧 With sound' : '👀 Muted'}</span></div>
+      ${captionNote(S, round)}
+      <p class="hint">Hold a name while that character talks to add cues for everyone.</p>
+      ${markPanel(S, d, round, { intro: false })}</div>`;
   }
-  const what = round.clip.source === 'youtube' && S.prefs.subs ? 'muted, with subtitles' : 'with no sound';
-  return `<div class="practice">${btn(`👀 Practice: watch it ${what}`, 'practice', { cls: 'ghost small' })}</div>`;
+  const subs = round.clip.source === 'youtube' && S.prefs.subs;
+  return `<div class="practice"><span class="hint">Practice run:</span>
+    <div class="row">${btn(subs ? '👀 Muted + subtitles' : '👀 Muted', 'practice', { cls: 'ghost small grow' })}${btn('🎧 With sound', 'practice', { cls: 'ghost small grow', arg: 'sound' })}</div></div>`;
 }
 
 function meter() {
@@ -497,27 +603,23 @@ function recControls(S, d) {
       return `<div class="rec-card"><b>Starting your mic…</b><p class="hint">If your phone asks, tap <b>Allow</b>.</p>
         ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     case 'armed': {
-      const live = round.cast.filter((pid) => playerById(r, pid)?.connected && !['done', 'skipped'].includes(round.status[pid]));
+      const live = round.cast.filter((pid) => playerById(r, pid)?.connected && !['done', 'skipped'].includes(round.status[pid]) && !round.takes[pid]);
       const ready = live.filter((pid) => round.status[pid] === 'ready').length;
       return `<div class="rec-card"><b>✋ You're ready!</b><p>Waiting for everyone (${ready}/${live.length} ready). Say something to test your mic:</p>${meter()}
         ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     }
     case 'countdown':
-      return `<div class="rec-card"><b>Get ready…</b><p>You're <b>${esc(roles)}</b>.</p>${meter()}</div>`;
+      return `<div class="rec-card"><b>${rec.punch ? 'Redoing one part. Get ready…' : 'Get ready…'}</b><p>You're <b>${esc(roles)}</b>.</p>${strip('live')}${cueNext()}${meter()}</div>`;
     case 'recording':
-      return `<div class="rec-card live"><b>🔴 Recording. You're ${esc(roles)}</b>
+      return `<div class="rec-card live"><b>🔴 ${rec.punch ? 'Redoing one part' : 'Recording'}. You're ${esc(roles)}</b>
+        ${strip('live')}${cueNext()}
         <div class="progress"><i id="rec-progress"></i></div>${meter()}${captionNote(S, round)}
         ${btn('Stop & cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     case 'processing':
-      return `<div class="rec-card"><b>Cutting your take…</b></div>`;
+      return `<div class="rec-card"><b>${rec.base ? 'Patching it in…' : 'Cutting your take…'}</b></div>`;
     case 'review':
     case 'listening':
-      return `<div class="rec-card"><b>How was it?</b>
-        <div class="row">
-          ${rec.state === 'listening' ? btn('■ Stop', 'rec-stop-listen', { cls: 'grow' }) : btn('▶ Listen back', 'rec-listen', { cls: 'grow' })}
-          ${btn('↺ Redo', 'rec-redo', { cls: 'ghost grow' })}
-        </div>
-        ${btn('✓ Use this take', 'rec-keep', { cls: 'primary big' })}</div>`;
+      return reviewCard(S, d, round);
     case 'uploading':
       return `<div class="rec-card"><b>Saving your take…</b></div>`;
     case 'error':
@@ -528,7 +630,9 @@ function recControls(S, d) {
   }
 
   if (myStatus === 'done') {
-    return `<div class="waiting">✅ Your take is saved. Waiting for the others…</div>`;
+    const canFix = rec.state === 'done' && rec.saved && !someoneElseRecording(S, d);
+    return `<div class="waiting">✅ Your take is saved. Waiting for the others…</div>
+      ${canFix ? `<div class="cta">${btn('✏️ Fix part of my take', 'rec-fix', { cls: 'ghost small' })}</div>` : ''}`;
   }
 
   if (!together) {
@@ -539,24 +643,27 @@ function recControls(S, d) {
       return `<div class="on-deck">
         ${st === 'recording' ? `<div class="onair-badge">ON AIR</div><b>${esc(nameOf(r, turn))}</b> is recording as ${esc(rolesText(round, turn))}.<p>Shhh! 🤫</p>` : `<b>${esc(nameOf(r, turn))}</b> is up now (${esc(rolesText(round, turn))}).`}
         <p class="hint">You're voicing <b>${esc(roles)}</b>. ${ahead > 0 ? `You're up after ${ahead} more.` : ''}</p>
-        ${practice(S, round)}${subsToggle(S, round)}</div>`;
+        ${cueSummary(S, d, round)}
+        ${practice(S, d, round)}${subsToggle(S, round)}</div>`;
     }
     return `<div class="rec-card yourturn"><b>🎙️ Your turn! You're ${esc(roles)}</b>
       <p>${noSound(S, round)} Do your character's lines when they talk. Improvise as much as you like!</p>
+      ${cueSummary(S, d, round)}
       ${subsToggle(S, round)}
       ${backingToggle}
       ${btn("I'm ready, start! 🎬", 'rec-arm', { cls: 'primary big' })}
-      ${practice(S, round)}</div>`;
+      ${practice(S, d, round)}</div>`;
   }
 
   // Once the group take has been triggered, anyone not in it records their part solo.
   const missed = !!round.goAt;
   return `<div class="rec-card yourturn"><b>🎙️ You're ${esc(roles)}</b>
     <p>${missed ? 'The group take already started. Record yours on your own. It all gets mixed together!' : 'Everyone records at the same moment.'} ${noSound(S, round)} Do your character's lines when they talk.</p>
+    ${cueSummary(S, d, round)}
     ${subsToggle(S, round)}
     ${backingToggle}
     ${btn(missed ? 'Record my part 🎬' : "I'm ready ✋", 'rec-arm', { cls: 'primary big' })}
-    ${practice(S, round)}</div>`;
+    ${practice(S, d, round)}</div>`;
 }
 
 function noSound(S, round) {

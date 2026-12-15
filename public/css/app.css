@@ -453,3 +453,53 @@ body.tv .floater { font-size: 72px; }
   background: var(--paper); border-radius: 4px; padding: 3px 5px 2px;
 }
 .hint .cc-badge { margin: 0 2px 0 0; vertical-align: 1px; }
+
+/* ------------------------------------------------------------ cue track + marking lines */
+.cue-strip { display: block; width: 100%; height: 40px; border-radius: 10px; background: rgba(0, 0, 0, .28); touch-action: manipulation; }
+.cue-strip[data-mode='review'] { cursor: pointer; }
+.cue-next:empty { display: none; }
+.cue-next { min-height: 1.45em; margin: 0; text-align: center; font-weight: 700; font-size: 15px; color: var(--paper); }
+.cue-sum { font-size: 15px; }
+.rec-card .cue-sum { color: var(--paper); }
+.cue-sum b { color: var(--gold); }
+.marking { display: grid; gap: 10px; }
+.marking h3 small { text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--dim); margin-left: 4px; }
+.marking .hint { margin: 0; }
+.holders { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.hold {
+  --c: var(--gold);
+  position: relative; display: grid; gap: 2px; justify-items: center; min-width: 0;
+  padding: 14px 8px 12px; border-radius: 16px; cursor: pointer;
+  background: var(--ink-3); border: 2px solid var(--c); color: var(--paper);
+  box-shadow: 0 3px 0 #0a0705;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  transition: transform .06s, background .06s;
+}
+.hold b { font-size: 17px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hold small { color: var(--muted); font-size: 12px; }
+.hold.holding { background: var(--c); color: var(--ink); transform: translateY(2px) scale(.98); box-shadow: 0 0 0 4px rgba(255, 255, 255, .15), 0 0 24px var(--c); }
+.hold.holding small { color: var(--ink); }
+.cue-badge {
+  position: absolute; z-index: 4; top: 10px; right: 10px; pointer-events: none;
+  padding: 7px 12px; border-radius: 999px; font: 800 15px/1 var(--body);
+  background: rgba(10, 7, 5, .82); color: var(--paper); box-shadow: 0 4px 14px rgba(0, 0, 0, .4);
+}
+.cue-badge[hidden] { display: none; }
+.cue-badge.soon { color: var(--gold); }
+.cue-badge.now { background: var(--gold); color: var(--ink); font-size: 17px; animation: cuepulse .7s ease-in-out infinite; }
+@keyframes cuepulse { 50% { box-shadow: 0 0 0 6px rgba(255, 196, 61, .35); } }
+body.tv .cue-badge { display: none; }
+.score { margin: 0; font-size: 15px; }
+.rec-card p.score { color: var(--paper); }
+.score b { color: var(--gold); }
+.rec-card p.score.warn { color: #ffb3ab; }
+.missed { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 14px; color: var(--muted); }
+.missed .btn.mini { border-color: var(--red); }
+.sel-bar { display: grid; gap: 8px; padding: 10px; border-radius: 14px; border: 2px solid var(--gold); background: rgba(255, 196, 61, .08); }
+.sel-bar > span { font-size: 14px; color: var(--muted); }
+.sel-bar > span b { color: var(--gold); }
+.rec-card .sel-bar .row .btn.mini { flex: 0 0 auto; }
+.hint.small { font-size: 13px; margin: 0; }
+.practice .row { justify-content: center; width: 100%; }
+.practice.on { justify-items: stretch; }
+.practice.on > .row .hint { margin: 0; }
