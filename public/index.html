@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Dubble Trouble</title>
+  <meta name="description" content="A party game for your phones: mute a movie scene, voice the characters with friends, then watch the premiere.">
+  <meta name="theme-color" content="#16110E">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Dubble">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="preload" href="/fonts/bungee.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/outfit-600.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <div id="app">
+    <section id="stage" class="stage" data-kind="none" data-state="idle" aria-label="Video">
+      <div class="stage-frame">
+        <div id="yt-host"></div>
+        <video id="file-video" playsinline webkit-playsinline preload="auto"></video>
+        <div id="stage-shield"></div>
+        <div id="stage-overlay"></div>
+      </div>
+    </section>
+    <main id="panel"></main>
+  </div>
+  <div id="floaters" aria-hidden="true"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <noscript>Dubble Trouble needs JavaScript turned on.</noscript>
+  <script src="/socket.io/socket.io.min.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

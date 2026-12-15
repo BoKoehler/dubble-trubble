@@ -1,0 +1,14 @@
+# One-click setup for Render (https://render.com): New -> Blueprint -> pick this repo.
+services:
+  - type: web
+    name: dubble-trouble
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: YOUTUBE_API_KEY
+        sync: false # Render asks you for this value. Leave it blank to skip in-game search.

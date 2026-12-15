@@ -1,0 +1,667 @@
+// Pure HTML builders for every screen. app.js owns state and behavior.
+import { IDEAS, QUICK_SEARCHES } from './ideas.js';
+
+export const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+export function fmt(t, tenths = false) {
+  if (!Number.isFinite(t) || t < 0) t = 0;
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  const ss = tenths ? s.toFixed(1).padStart(4, '0') : String(Math.floor(s)).padStart(2, '0');
+  return `${m}:${ss}`;
+}
+
+const REACTIONS = ['😂', '🔥', '💀', '👏', '😭', '🤯', '❤️', '🍅'];
+
+const STATUS = {
+  waiting: { icon: '⏳', label: 'Not ready' },
+  ready: { icon: '✋', label: 'Ready' },
+  recording: { icon: '🔴', label: 'Recording' },
+  review: { icon: '👂', label: 'Reviewing' },
+  done: { icon: '✅', label: 'Take saved' },
+  skipped: { icon: '⏭️', label: 'Skipped' },
+};
+
+export function avatar(p, size = '') {
+  if (!p) return '';
+  const initial = [...(p.name || '?')][0].toUpperCase();
+  return `<span class="av ${size} ${p.connected === false ? 'away' : ''}" style="--c:${esc(p.color)}" aria-hidden="true">${esc(initial)}</span>`;
+}
+
+const playerById = (room, id) => room.players.find((p) => p.id === id);
+const nameOf = (room, id) => playerById(room, id)?.name || 'Someone';
+
+function rolesOf(round, pid) {
+  return round.characters.filter((c) => c.playerIds.includes(pid)).map((c) => c.name);
+}
+
+function rolesText(round, pid) {
+  const r = rolesOf(round, pid);
+  return r.length ? r.join(' & ') : 'extras & sound effects';
+}
+
+function btn(label, act, { cls = '', arg = '', disabled = false, attrs = '' } = {}) {
+  return `<button type="button" class="btn ${cls}" data-act="${act}"${arg !== '' ? ` data-arg="${esc(arg)}"` : ''}${disabled ? ' disabled' : ''} ${attrs}>${label}</button>`;
+}
+
+// ---------------------------------------------------------------- home
+
+export function home(S) {
+  const h = S.home;
+  const tabs = [
+    ['host', 'Host'],
+    ['join', 'Join'],
+    ['tv', 'TV screen'],
+  ];
+  let body = '';
+  if (h.tab === 'host') {
+    body = `
+      <form data-submit="host" class="stack">
+        <label class="field"><span>Your name</span>
+          <input data-model="home.name" value="${esc(h.name)}" maxlength="16" autocomplete="nickname" placeholder="e.g. Sam" enterkeyhint="go"></label>
+        <button class="btn primary big" type="submit" ${h.busy ? 'disabled' : ''}>🎬 Start a party</button>
+        <p class="hint">You'll get a room code. Friends open this site on their phones and type it in.</p>
+      </form>`;
+  } else if (h.tab === 'join') {
+    body = `
+      <form data-submit="join" class="stack">
+        <label class="field"><span>Room code</span>
+          <input data-model="home.code" value="${esc(h.code)}" maxlength="4" autocapitalize="characters" autocomplete="off" spellcheck="false" class="code-input" placeholder="ABCD"></label>
+        <label class="field"><span>Your name</span>
+          <input data-model="home.name" value="${esc(h.name)}" maxlength="16" autocomplete="nickname" placeholder="e.g. Sam" enterkeyhint="go"></label>
+        <button class="btn primary big" type="submit" ${h.busy ? 'disabled' : ''}>🎤 Join the party</button>
+      </form>`;
+  } else {
+    body = `
+      <form data-submit="tv" class="stack">
+        <label class="field"><span>Room code</span>
+          <input data-model="home.code" value="${esc(h.code)}" maxlength="4" autocapitalize="characters" autocomplete="off" spellcheck="false" class="code-input" placeholder="ABCD"></label>
+        <button class="btn primary big" type="submit" ${h.busy ? 'disabled' : ''}>📺 Use this as the TV screen</button>
+        <p class="hint">Optional. Open this on a TV, laptop or tablet so everyone in the room can watch on one big screen. Nobody plays on this device.</p>
+      </form>`;
+  }
+  return `
+    <div class="home">
+      <div class="logo" aria-label="Dubble Trouble">
+        <div class="onair">ON AIR</div>
+        <h1><span>DUBBLE</span><span>TROUBLE</span></h1>
+        <p class="tag">Mute a movie scene. Voice it with your friends. Watch the premiere.</p>
+      </div>
+      <div class="card">
+        <div class="seg" role="tablist">
+          ${tabs.map(([k, l]) => `<button role="tab" class="${h.tab === k ? 'on' : ''}" data-act="home-tab" data-arg="${k}">${l}</button>`).join('')}
+        </div>
+        ${h.error ? `<div class="error">${esc(h.error)}</div>` : ''}
+        ${body}
+      </div>
+      <ol class="how">
+        <li><b>Pick a scene</b> from YouTube.</li>
+        <li><b>Watch it</b> once with the real sound.</li>
+        <li><b>Grab a character</b> and record your lines.</li>
+        <li><b>Premiere!</b> Watch everyone's voices together.</li>
+      </ol>
+    </div>`;
+}
+
+// ---------------------------------------------------------------- shared bits
+
+function topbar(S, d) {
+  const r = S.room;
+  return `
+    <div class="topbar">
+      <div class="brand-mini">DUBBLE<b>TROUBLE</b></div>
+      <div class="top-right">
+        ${S.conn !== 'online' ? '<span class="pill warn">Reconnecting…</span>' : ''}
+        <button class="code-chip" data-act="invite" aria-label="Invite friends">ROOM <b>${esc(r.code)}</b></button>
+        <button class="icon-btn" data-act="menu" aria-label="Menu">⋯</button>
+      </div>
+    </div>
+    ${S.ui.menu ? menu(S, d) : ''}`;
+}
+
+function menu(S, d) {
+  return `
+    <div class="menu card">
+      ${btn('📤 Invite friends', 'invite', { cls: 'ghost' })}
+      ${btn('🔄 Reload', 'reload', { cls: 'ghost' })}
+      ${btn(d.isScreen ? '📺 Disconnect TV' : '🚪 Leave game', 'leave', { cls: 'ghost danger' })}
+    </div>`;
+}
+
+function playersList(S, d, { statuses = null, manage = false } = {}) {
+  const r = S.room;
+  return `
+    <ul class="players">
+      ${r.players
+        .map((p) => {
+          const st = statuses ? STATUS[statuses[p.id]] : null;
+          const host = p.id === r.hostId ? '<span class="crown" title="Host">👑</span>' : '';
+          const you = p.id === d.pid ? '<span class="you">you</span>' : '';
+          const tools =
+            manage && d.isHost && p.id !== d.pid
+              ? `<span class="tools">${btn('👑', 'make-host', { cls: 'mini ghost', arg: p.id, attrs: 'aria-label="Make host"' })}${btn('✕', 'kick', { cls: 'mini ghost', arg: p.id, attrs: 'aria-label="Remove"' })}</span>`
+              : '';
+          return `<li class="${p.connected ? '' : 'away'}">${avatar(p)}<span class="pname">${esc(p.name)}</span>${host}${you}
+            ${st ? `<span class="status" title="${st.label}">${st.icon}</span>` : ''}${!p.connected ? '<span class="pill">away</span>' : ''}${tools}</li>`;
+        })
+        .join('')}
+    </ul>`;
+}
+
+function characterChips(round, room) {
+  return `<div class="chips">${round.characters
+    .map((c) => {
+      const who = c.playerIds.map((id) => playerById(room, id)).filter(Boolean);
+      return `<span class="chip">${esc(c.name)}${who.length ? ` · ${who.map((p) => avatar(p, 'xs')).join('')}` : ''}</span>`;
+    })
+    .join('')}</div>`;
+}
+
+function history(S, d) {
+  const r = S.room;
+  if (!r.history.length) return '';
+  return `
+    <section>
+      <h3>🎞️ Tonight's dubs</h3>
+      <ul class="reel">
+        ${r.history
+          .map(
+            (h) => `<li>
+              ${h.thumb ? `<img src="${esc(h.thumb)}" alt="" loading="lazy">` : '<div class="thumb-ph">🎬</div>'}
+              <div><b>${esc(h.title)}</b><small>${h.cast
+                .map((c) => `${esc(c.name)}: ${c.playerIds.map((id) => esc(nameOf(r, id))).join(', ') || '—'}`)
+                .join(' · ')}</small></div>
+              ${d.isHost ? btn('▶', 'rewatch', { cls: 'mini', arg: h.id, attrs: 'aria-label="Watch again"' }) : ''}
+            </li>`,
+          )
+          .join('')}
+      </ul>
+    </section>`;
+}
+
+function settingsCard(S, d) {
+  const st = S.room.settings;
+  const opt = (key, val, title, sub) =>
+    `<button class="opt ${st[key] === val ? 'on' : ''}" data-act="set-${key}" data-arg="${val}" ${!d.isHost ? 'disabled' : ''}>
+      <b>${title}</b><small>${sub}</small></button>`;
+  return `
+    <section class="card">
+      <h3>Where do we watch?</h3>
+      <div class="opts">
+        ${opt('playback', 'screen', '📺 One main screen', S.room.screenCount ? 'The TV screen plays everything' : "The host's phone plays everything (or add a TV)")}
+        ${opt('playback', 'all', '📱 Every phone', 'For playing remotely, like on a call')}
+      </div>
+      <h3>How do we record?</h3>
+      <div class="opts">
+        ${opt('recording', 'turns', '🎙️ Take turns', 'One at a time, hearing the earlier takes. Best in the same room.')}
+        ${opt('recording', 'together', '👯 All at once', 'Everyone records at the same moment. Best remote or with earbuds.')}
+      </div>
+    </section>`;
+}
+
+// ---------------------------------------------------------------- lobby
+
+function lobby(S, d) {
+  const r = S.room;
+  const host = playerById(r, r.hostId);
+  const joinUrl = `${location.host}`;
+  return `
+    <section class="lobby-hero">
+      <div class="label">Room code</div>
+      <div class="big-code">${esc(r.code)}</div>
+      <p class="hint">Friends go to <b>${esc(joinUrl)}</b> and enter the code.</p>
+      <div class="row center">
+        ${btn('📤 Invite', 'invite', { cls: 'small' })}
+        ${btn(S.ui.qr ? 'Hide QR' : '🔳 Show QR', 'toggle-qr', { cls: 'small ghost' })}
+      </div>
+      ${S.ui.qr ? `<img class="qr" alt="QR code to join" src="/api/qr?d=${encodeURIComponent(d.joinLink)}">` : ''}
+    </section>
+    <section>
+      <h3>Players (${r.players.length})</h3>
+      ${playersList(S, d, { manage: true })}
+      ${r.screenCount ? `<p class="hint">📺 TV screen connected${r.screenCount > 1 ? ` (${r.screenCount})` : ''}.</p>` : ''}
+    </section>
+    ${d.isHost ? settingsCard(S, d) : ''}
+    <div class="cta">
+      ${
+        d.isHost
+          ? btn('🎬 Choose a scene', 'open-picker', { cls: 'primary big' })
+          : `<div class="waiting">${r.picking ? `🎬 <b>${esc(host?.name)}</b> is picking a scene…` : `Waiting for <b>${esc(host?.name || 'the host')}</b> to pick a scene…`}</div>`
+      }
+    </div>
+    ${!d.isHost ? `<p class="hint center">${r.settings.playback === 'all' ? '📱 Every phone plays the video' : '📺 One main screen plays the video'} · ${r.settings.recording === 'turns' ? '🎙️ Taking turns' : '👯 Recording all at once'}</p>` : ''}
+    ${history(S, d)}
+    ${d.isHost && !r.screenCount ? '<p class="tip">💡 Got a TV or laptop? Open this site on it, tap <b>TV screen</b> and enter the code. Everyone watches there.</p>' : ''}`;
+}
+
+// ---------------------------------------------------------------- picker (host)
+
+function picker(S) {
+  const p = S.picker;
+  if (p.draft) return draftEditor(S);
+  const tabs = [
+    ['ideas', '💡 Ideas'],
+    ['search', '🔎 Search'],
+    ['link', '🔗 Paste link'],
+  ];
+  let body = '';
+  if (p.tab === 'ideas') {
+    body = `
+      <p class="hint">Famous scenes that are great to dub. Tap one to find it${S.config.search ? '' : ' on YouTube'}.</p>
+      <ul class="ideas">
+        ${IDEAS.map(
+          (idea, i) => `<li><button class="idea" data-act="idea" data-arg="${i}">
+            <span class="em">${idea.emoji}</span><span><b>${esc(idea.title)}</b><small>${idea.characters.map(esc).join(' · ')}</small></span></button></li>`,
+        ).join('')}
+      </ul>`;
+  } else if (p.tab === 'search') {
+    if (!S.config.search) {
+      body = `
+        <div class="note">
+          <p><b>In-game search isn't switched on yet.</b> Whoever runs the server can add a free YouTube key (see the setup guide).</p>
+          <p>For now: find a clip on YouTube, tap <b>Share → Copy link</b>, then paste it in the <b>Paste link</b> tab.</p>
+        </div>
+        <form data-submit="open-yt" class="row">
+          <input data-model="picker.query" value="${esc(p.query)}" placeholder="What scene?" enterkeyhint="search">
+          <button class="btn" type="submit">Open YouTube ↗</button>
+        </form>`;
+    } else {
+      body = `
+        <form data-submit="search" class="row">
+          <input data-model="picker.query" value="${esc(p.query)}" placeholder="Movie, show, scene…" enterkeyhint="search" type="search">
+          <button class="btn primary" type="submit">Search</button>
+        </form>
+        ${p.idea ? `<p class="hint">Characters ready: ${p.idea.characters.map(esc).join(', ')}</p>` : ''}
+        <div class="chips scroll">${QUICK_SEARCHES.map((q, i) => `<button class="chip btnish" data-act="quick" data-arg="${i}">${esc(q.label)}</button>`).join('')}</div>
+        ${p.loading ? '<div class="loading">Searching…</div>' : ''}
+        ${p.error ? `<div class="error">${esc(p.error)}</div>` : ''}
+        <ul class="results">
+          ${(p.results || [])
+            .map(
+              (v, i) => `<li><button class="result" data-act="pick-result" data-arg="${i}">
+                <span class="thumb"><img src="${esc(v.thumb)}" alt="" loading="lazy"><i>${fmt(v.duration)}</i></span>
+                <span class="meta"><b>${esc(v.title)}</b><small>${esc(v.channel)}</small></span></button></li>`,
+            )
+            .join('')}
+        </ul>
+        ${p.results && !p.results.length && !p.loading ? '<p class="hint">No clips found. Try other words.</p>' : ''}`;
+    }
+  } else {
+    body = `
+      <form data-submit="load-link" class="stack">
+        <label class="field"><span>YouTube link</span>
+          <input data-model="picker.link" value="${esc(p.link)}" placeholder="https://youtu.be/…" inputmode="url" autocomplete="off" enterkeyhint="go"></label>
+        <button class="btn primary" type="submit">Load clip</button>
+      </form>
+      ${p.error ? `<div class="error">${esc(p.error)}</div>` : ''}
+      ${p.idea ? `<p class="hint">Characters ready for <b>${esc(p.idea.title)}</b>: ${p.idea.characters.map(esc).join(', ')}</p>` : ''}
+      <p class="hint">Works with normal videos and Shorts. In the YouTube app tap <b>Share → Copy link</b>. A direct .mp4 link works too.</p>
+      ${btn('Find a clip on YouTube ↗', 'open-yt', { cls: 'ghost' })}`;
+  }
+  return `
+    <div class="sheet-head"><h2>Choose a scene</h2>${btn('✕', 'close-picker', { cls: 'icon-btn', attrs: 'aria-label="Close"' })}</div>
+    <div class="seg">${tabs.map(([k, l]) => `<button class="${p.tab === k ? 'on' : ''}" data-act="picker-tab" data-arg="${k}">${l}</button>`).join('')}</div>
+    ${body}`;
+}
+
+function draftEditor(S) {
+  const p = S.picker;
+  const dr = p.draft;
+  const c = dr.clip;
+  const hasEnd = Number.isFinite(c.end);
+  const len = hasEnd ? c.end - c.start : 0;
+  const tooLong = len > 180;
+  const tooShort = hasEnd && len < 3;
+  return `
+    <div class="sheet-head">${btn('← Back', 'draft-back', { cls: 'ghost small' })}<h2>Set up the scene</h2></div>
+    ${dr.error ? `<div class="error">${esc(dr.error)}</div>` : '<p class="hint">Tap ▶ on the video to watch. Then use the buttons to mark where the scene starts and ends.</p>'}
+    <label class="field"><span>Scene name</span><input data-model="draft.title" value="${esc(c.title)}" maxlength="120"></label>
+    <div class="trim card">
+      <div class="trim-row">
+        <div><small>Start</small><b>${fmt(c.start, true)}</b></div>
+        <div class="trim-len ${tooLong || tooShort ? 'bad' : ''}"><small>Length</small><b>${hasEnd ? `${Math.round(len)}s` : '—'}</b></div>
+        <div><small>End</small><b>${hasEnd ? fmt(c.end, true) : '—'}</b></div>
+      </div>
+      <div class="now">Video is at <b id="pick-now">0:00.0</b></div>
+      <div class="row">
+        ${btn('⏮ Start here', 'draft-start', { cls: 'small grow' })}
+        ${btn('End here ⏭', 'draft-end', { cls: 'small grow' })}
+      </div>
+      <div class="row nudges">
+        <span>Start</span>${btn('−1s', 'nudge', { cls: 'mini', arg: 'start:-1' })}${btn('+1s', 'nudge', { cls: 'mini', arg: 'start:1' })}
+        <span>End</span>${btn('−1s', 'nudge', { cls: 'mini', arg: 'end:-1' })}${btn('+1s', 'nudge', { cls: 'mini', arg: 'end:1' })}
+      </div>
+      <div class="row nudges"><span>Length</span>${[15, 30, 45, 60, 90].map((s) => btn(`${s}s`, 'draft-len', { cls: 'mini', arg: s })).join('')}</div>
+      ${tooLong ? '<p class="error small">Keep scenes under 3 minutes. 30–90 seconds is the sweet spot.</p>' : ''}
+    </div>
+    <h3>Characters</h3>
+    <ul class="char-edit">
+      ${dr.characters
+        .map(
+          (name, i) => `<li><input data-model="draft.char.${i}" value="${esc(name)}" maxlength="24" placeholder="Character ${i + 1}">
+          ${dr.characters.length > 1 ? btn('✕', 'char-remove', { cls: 'mini ghost', arg: i, attrs: 'aria-label="Remove character"' }) : ''}</li>`,
+        )
+        .join('')}
+    </ul>
+    ${dr.characters.length < 10 ? btn('+ Add character', 'char-add', { cls: 'ghost small' }) : ''}
+    <p class="hint">Tip: "Narrator" or "Background voices" make good extra roles.</p>
+    <div class="cta sticky">${btn('Use this scene ▶', 'choose', { cls: 'primary big', disabled: !hasEnd || tooLong || tooShort })}</div>`;
+}
+
+// ---------------------------------------------------------------- preview
+
+function preview(S, d) {
+  const r = S.room;
+  const round = r.round;
+  const watched = round.watched.length;
+  const iWatched = round.watched.includes(d.pid);
+  return `
+    <div class="phase-head"><span class="step">1 / 4</span><h2>Watch the scene</h2></div>
+    <p class="scene-title">${esc(round.clip.title)} <small>${Math.round(round.clip.end - round.clip.start)}s</small></p>
+    ${
+      d.playsHere
+        ? `<p class="hint">${d.isMain && r.settings.playback === 'screen' ? 'Everyone watches this screen.' : 'Watch it with the sound on.'} Notice who says what. You'll be doing the voices next!</p>`
+        : `<div class="look-up">📺<b>Watch it on the main screen</b><span>Listen to who says what.</span></div>
+           ${btn('Watch on my phone instead', 'watch-here', { cls: 'ghost small' })}`
+    }
+    <h3>Who's in it</h3>
+    ${characterChips(round, r)}
+    <div class="cta">
+      ${
+        d.isHost
+          ? `${r.settings.playback === 'screen' ? btn('🔁 Replay on main screen', 'replay-preview', { cls: 'ghost' }) : ''}
+             ${btn('Next: pick roles →', 'to-cast', { cls: 'primary big' })}
+             <p class="hint center">${watched}/${r.players.length} said they're ready</p>`
+          : iWatched
+            ? `<div class="waiting">✓ Got it. Waiting for <b>${esc(nameOf(r, r.hostId))}</b>…</div>`
+            : btn('✓ Got it', 'watched', { cls: 'primary big' })
+      }
+    </div>`;
+}
+
+// ---------------------------------------------------------------- cast
+
+function cast(S, d) {
+  const r = S.room;
+  const round = r.round;
+  if (S.ui.editChars) {
+    return `
+      <div class="phase-head"><span class="step">2 / 4</span><h2>Edit characters</h2></div>
+      <ul class="char-edit">
+        ${S.ui.editChars.map((n, i) => `<li><input data-model="edit.char.${i}" value="${esc(n)}" maxlength="24">${S.ui.editChars.length > 1 ? btn('✕', 'edit-remove', { cls: 'mini ghost', arg: i }) : ''}</li>`).join('')}
+      </ul>
+      ${S.ui.editChars.length < 10 ? btn('+ Add character', 'edit-add', { cls: 'ghost small' }) : ''}
+      <div class="row">${btn('Cancel', 'edit-cancel', { cls: 'ghost grow' })}${btn('Save', 'edit-save', { cls: 'primary grow' })}</div>`;
+  }
+  const mine = rolesOf(round, d.pid);
+  return `
+    <div class="phase-head"><span class="step">2 / 4</span><h2>Pick your role</h2></div>
+    <p class="hint">Tap a character to voice them. You can take more than one, and two people can share one.</p>
+    <ul class="roles">
+      ${round.characters
+        .map((c) => {
+          const who = c.playerIds.map((id) => playerById(r, id)).filter(Boolean);
+          const me = c.playerIds.includes(d.pid);
+          return `<li><button class="role ${me ? 'mine' : ''} ${who.length ? '' : 'open'}" data-act="claim" data-arg="${esc(c.id)}">
+            <b>${esc(c.name)}</b>
+            <span class="who">${who.length ? who.map((p) => `${avatar(p, 'xs')}<span>${esc(p.name)}</span>`).join('') : '<em>Open</em>'}</span>
+            <span class="tick">${me ? '✓ You' : 'Tap'}</span></button></li>`;
+        })
+        .join('')}
+    </ul>
+    <p class="hint">${mine.length ? `You're voicing <b>${mine.map(esc).join(' & ')}</b>.` : "No role? You're on <b>extras & sound effects</b>. Go wild."}</p>
+    <div class="cta">
+      ${
+        d.isHost
+          ? `<div class="row">${btn('🎲 Random', 'shuffle', { cls: 'ghost grow' })}${btn('✏️ Edit', 'edit-chars', { cls: 'ghost grow' })}${btn('↩ Rewatch', 'back-preview', { cls: 'ghost grow' })}</div>
+             <div class="mode-line">Recording: <button class="link" data-act="toggle-recording">${r.settings.recording === 'turns' ? '🎙️ Take turns' : '👯 All at once'} (change)</button></div>
+             ${btn('🎙️ Start recording', 'start-rec', { cls: 'primary big' })}`
+          : `<div class="waiting">Waiting for <b>${esc(nameOf(r, r.hostId))}</b> to start recording…</div>`
+      }
+    </div>`;
+}
+
+// ---------------------------------------------------------------- record
+
+function statusBoard(S, d) {
+  const r = S.room;
+  const round = r.round;
+  return `
+    <ul class="board">
+      ${round.cast
+        .map((pid) => {
+          const p = playerById(r, pid);
+          const st = round.status[pid] || 'waiting';
+          const isTurn = round.turn === pid;
+          return `<li class="${isTurn ? 'turn' : ''} st-${st}">${avatar(p || { name: '?', color: '#777' }, 'sm')}
+            <span class="pname">${esc(p?.name || 'Left')}<small>${esc(rolesText(round, pid))}</small></span>
+            <span class="status">${STATUS[st]?.icon || ''}</span>
+            ${
+              d.isHost && st !== 'done'
+                ? st === 'skipped'
+                  ? btn('Undo', 'unskip', { cls: 'mini ghost', arg: pid })
+                  : btn('Skip', 'skip', { cls: 'mini ghost', arg: pid })
+                : ''
+            }</li>`;
+        })
+        .join('')}
+    </ul>`;
+}
+
+function meter() {
+  return '<div class="meter" aria-hidden="true"><i id="rec-level"></i></div>';
+}
+
+function recControls(S, d) {
+  const r = S.room;
+  const round = r.round;
+  const rec = S.rec;
+  const together = r.settings.recording === 'together';
+  const roles = rolesText(round, d.pid);
+  const othersDone = Object.keys(round.takes).filter((pid) => pid !== d.pid).length;
+  const backingToggle =
+    othersDone > 0
+      ? `<label class="toggle"><input type="checkbox" data-act="toggle-backing" ${S.ui.backing ? 'checked' : ''}><span>Hear the ${othersDone} earlier take${othersDone > 1 ? 's' : ''} while I record <small>(earbuds stop echo)</small></span></label>`
+      : '';
+  const myStatus = round.status[d.pid];
+
+  if (myStatus === 'skipped') return `<div class="waiting">⏭️ The host skipped you for this scene.</div>`;
+
+  switch (rec.state) {
+    case 'arming':
+      return `<div class="rec-card"><b>Starting your mic…</b><p class="hint">If your phone asks, tap <b>Allow</b>.</p></div>`;
+    case 'armed': {
+      const live = round.cast.filter((pid) => playerById(r, pid)?.connected && !['done', 'skipped'].includes(round.status[pid]));
+      const ready = live.filter((pid) => round.status[pid] === 'ready').length;
+      return `<div class="rec-card"><b>✋ You're ready!</b><p>Waiting for everyone (${ready}/${live.length} ready). Say something to test your mic:</p>${meter()}
+        ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
+    }
+    case 'countdown':
+      return `<div class="rec-card"><b>Get ready…</b><p>You're <b>${esc(roles)}</b>.</p>${meter()}</div>`;
+    case 'recording':
+      return `<div class="rec-card live"><b>🔴 Recording. You're ${esc(roles)}</b>
+        <div class="progress"><i id="rec-progress"></i></div>${meter()}
+        ${btn('Stop & cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
+    case 'processing':
+      return `<div class="rec-card"><b>Cutting your take…</b></div>`;
+    case 'review':
+    case 'listening':
+      return `<div class="rec-card"><b>How was it?</b>
+        <div class="row">
+          ${rec.state === 'listening' ? btn('■ Stop', 'rec-stop-listen', { cls: 'grow' }) : btn('▶ Listen back', 'rec-listen', { cls: 'grow' })}
+          ${btn('↺ Redo', 'rec-redo', { cls: 'ghost grow' })}
+        </div>
+        ${btn('✓ Use this take', 'rec-keep', { cls: 'primary big' })}</div>`;
+    case 'uploading':
+      return `<div class="rec-card"><b>Saving your take…</b></div>`;
+    case 'error':
+      return `<div class="rec-card"><div class="error">${esc(rec.error)}</div>${btn('Try again', 'rec-arm', { cls: 'primary big' })}</div>`;
+    case 'done':
+    default:
+      break;
+  }
+
+  if (myStatus === 'done') {
+    return `<div class="waiting">✅ Your take is saved. Waiting for the others…</div>`;
+  }
+
+  if (!together) {
+    const turn = round.turn;
+    if (turn !== d.pid) {
+      const ahead = round.order.slice(0, round.order.indexOf(d.pid)).filter((pid) => !['done', 'skipped'].includes(round.status[pid])).length;
+      const st = round.status[turn];
+      return `<div class="on-deck">
+        ${st === 'recording' ? `<div class="onair-badge">ON AIR</div><b>${esc(nameOf(r, turn))}</b> is recording as ${esc(rolesText(round, turn))}.<p>Shhh! 🤫</p>` : `<b>${esc(nameOf(r, turn))}</b> is up now (${esc(rolesText(round, turn))}).`}
+        <p class="hint">You're voicing <b>${esc(roles)}</b>. ${ahead > 0 ? `You're up after ${ahead} more.` : ''}</p></div>`;
+    }
+    return `<div class="rec-card yourturn"><b>🎙️ Your turn! You're ${esc(roles)}</b>
+      <p>The scene plays with no sound. Do your character's lines when they talk. Improvise as much as you like!</p>
+      ${backingToggle}
+      ${btn("I'm ready, start! 🎬", 'rec-arm', { cls: 'primary big' })}</div>`;
+  }
+
+  // Once the group take has been triggered, anyone not in it records their part solo.
+  const missed = !!round.goAt;
+  return `<div class="rec-card yourturn"><b>🎙️ You're ${esc(roles)}</b>
+    <p>${missed ? 'The group take already started. Record yours on your own. It all gets mixed together!' : "Everyone records at the same moment. The scene plays with no sound. Do your character's lines when they talk."}</p>
+    ${backingToggle}
+    ${btn(missed ? 'Record my part 🎬' : "I'm ready ✋", 'rec-arm', { cls: 'primary big' })}</div>`;
+}
+
+function record(S, d) {
+  const r = S.room;
+  const round = r.round;
+  const inCast = round.cast.includes(d.pid);
+  const takes = Object.keys(round.takes).length;
+  const together = r.settings.recording === 'together';
+  const anyReady = round.cast.some((pid) => round.status[pid] === 'ready');
+  return `
+    <div class="phase-head"><span class="step">3 / 4</span><h2>Record</h2></div>
+    ${inCast ? recControls(S, d) : '<div class="waiting">You joined mid-scene, so you\'re in the audience for this one. You\'ll be in the next scene!</div>'}
+    <h3>${together ? 'Cast' : 'Recording order'}</h3>
+    ${statusBoard(S, d)}
+    ${
+      d.isHost
+        ? `<div class="cta host-tools">
+            ${together && !round.goAt && anyReady ? btn('Start now with whoever is ready', 'go-now', { cls: 'ghost' }) : ''}
+            ${takes ? btn(`🎬 Premiere now (${takes} take${takes > 1 ? 's' : ''})`, 'force-premiere', { cls: 'ghost' }) : ''}
+          </div>`
+        : ''
+    }`;
+}
+
+// ---------------------------------------------------------------- premiere
+
+function reactionsBar() {
+  return `<div class="reactions">${REACTIONS.map((e) => `<button data-act="react" data-arg="${e}" aria-label="React ${e}">${e}</button>`).join('')}</div>`;
+}
+
+export function credits(round, room) {
+  return `<ul class="credits">${round.characters
+    .map((c) => `<li><span>${esc(c.name)}</span><b>${c.playerIds.map((id) => esc(nameOf(room, id))).join(' & ') || '<em>uncast</em>'}</b></li>`)
+    .join('')}</ul>`;
+}
+
+function premiere(S, d) {
+  const r = S.room;
+  const pr = r.premiere;
+  const round = pr.round;
+  return `
+    <div class="phase-head"><span class="step">4 / 4</span><h2>Premiere</h2></div>
+    <p class="scene-title">${esc(round.clip.title)}</p>
+    ${
+      d.playsHere
+        ? ''
+        : `<div class="look-up">🍿<b>Eyes on the main screen!</b><span>React below. It shows up on screen.</span></div>`
+    }
+    ${reactionsBar()}
+    <h3>Starring</h3>
+    ${credits(round, r)}
+    <div class="cta">
+      ${d.isHost ? `<div class="row">${btn('▶ Watch again', 'replay', { cls: 'grow' })}${btn('Next scene →', 'next-scene', { cls: 'primary grow' })}</div>` : ''}
+      ${!d.playsHere ? btn('▶ Play it on my phone', 'watch-here', { cls: 'ghost' }) : !d.isHost ? btn('▶ Replay just for me', 'local-replay', { cls: 'ghost small' }) : ''}
+    </div>
+    ${history(S, d)}`;
+}
+
+// ---------------------------------------------------------------- room router
+
+export function room(S, d) {
+  if (d.isScreen) return tvPanel(S, d);
+  const r = S.room;
+  let body = '';
+  if (S.picker && d.isHost && r.phase === 'lobby') body = picker(S);
+  else if (r.phase === 'lobby') body = lobby(S, d);
+  else if (r.phase === 'preview' && r.round) body = preview(S, d);
+  else if (r.phase === 'cast' && r.round) body = cast(S, d);
+  else if (r.phase === 'record' && r.round) body = record(S, d);
+  else if (r.phase === 'premiere' && r.premiere) body = premiere(S, d);
+  else body = '<div class="waiting">Loading…</div>';
+  return topbar(S, d) + `<div class="phase phase-${r.phase}">${body}</div>`;
+}
+
+// ---------------------------------------------------------------- TV screen
+
+function tvPanel(S, d) {
+  const r = S.room;
+  const round = r.round;
+  let info = '';
+  if (r.phase === 'lobby') {
+    info = `<h2>${r.picking ? '🎬 Picking a scene…' : 'Waiting for the host'}</h2>${playersList(S, d)}`;
+  } else if (r.phase === 'preview') {
+    info = `<h2>Watch the scene</h2><p class="scene-title">${esc(round.clip.title)}</p>${characterChips(round, r)}`;
+  } else if (r.phase === 'cast') {
+    info = `<h2>Pick your roles!</h2>${characterChips(round, r)}`;
+  } else if (r.phase === 'record') {
+    info = `<h2>Recording</h2>${statusBoard(S, { ...d, isHost: false })}`;
+  } else if (r.phase === 'premiere' && r.premiere) {
+    info = `<h2>Premiere</h2><p class="scene-title">${esc(r.premiere.round.clip.title)}</p>${credits(r.premiere.round, r)}`;
+  }
+  return `
+    <aside class="tv-side">
+      <div class="brand-mini">DUBBLE<b>TROUBLE</b></div>
+      <div class="tv-join">
+        <div><div class="label">Join at ${esc(location.host)}</div><div class="big-code">${esc(r.code)}</div></div>
+        <img class="qr" alt="" src="/api/qr?d=${encodeURIComponent(d.joinLink)}">
+      </div>
+      ${S.conn !== 'online' ? '<span class="pill warn">Reconnecting…</span>' : ''}
+      <div class="tv-info">${info}</div>
+      <button class="link quiet" data-act="leave">Disconnect TV</button>
+    </aside>`;
+}
+
+// ---------------------------------------------------------------- stage overlays
+
+export const overlay = {
+  msg: (text) => `<div class="ov-msg">${esc(text)}</div>`,
+  hint: (text) => `<div class="ov-hint">${esc(text)}</div>`,
+  countdown: (n) => `<div class="ov-count" data-n="${n}">${n}</div>`,
+  onAir: () => '<div class="ov-onair">ON AIR</div>',
+  tapToStart: () => `<button class="ov-tap" data-act="tap-start"><span>🔊</span>Tap to start the premiere</button>`,
+  tapToPlay: () => `<button class="ov-tap" data-act="tap-play"><span>▶</span>Tap to play</button>`,
+  error: (text) => `<div class="ov-msg err">${esc(text)}</div>`,
+  titleCard: (round, room) => `
+    <div class="ov-title">
+      <small>Now premiering</small>
+      <h2>${esc(round.clip.title)}</h2>
+      <p>starring ${round.characters
+        .filter((c) => c.playerIds.length)
+        .map((c) => `<b>${c.playerIds.map((id) => esc(nameOf(room, id))).join(' & ')}</b> as ${esc(c.name)}`)
+        .join(', ') || 'the cast'}</p>
+    </div>`,
+  credits: (round, room, canReplay) => `
+    <div class="ov-credits">
+      <h2>THE END</h2>
+      ${credits(round, room)}
+      ${canReplay ? `<button class="btn small" data-act="local-replay">▶ Watch again</button>` : ''}
+    </div>`,
+  poster: (room, joinLink) => `
+    <div class="ov-poster">
+      <div class="onair">ON AIR</div>
+      <h1><span>DUBBLE</span><span>TROUBLE</span></h1>
+      <p>Join on your phone at <b>${esc(location.host)}</b> with code</p>
+      <div class="big-code">${esc(room.code)}</div>
+    </div>`,
+  tvRecording: (text) => `<div class="ov-onair">ON AIR</div><div class="ov-hint">${esc(text)}</div>`,
+};

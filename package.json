@@ -1,0 +1,21 @@
+{
+  "name": "dubble-trouble",
+  "version": "1.0.0",
+  "description": "A phone-first party game: mute a movie scene, voice the characters with your friends, watch the premiere.",
+  "private": true,
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.22.3",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.4"
+  }
+}
