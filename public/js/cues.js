@@ -81,6 +81,32 @@ export function nextCue(t, segs) {
   return null;
 }
 
+export const CHUNK_S = 5;
+
+/**
+ * Your parts for line-by-line recording: your marked lines, or (if none) the scene in
+ * ~5 s chunks. Each part keeps a slightly padded range a..b of the recording, never
+ * past halfway to the next or previous part.
+ */
+export function splitParts(lines, clip) {
+  const len = clip.end - clip.start;
+  let auto = false;
+  let parts = lines.map(([s, e]) => ({ s: Math.max(clip.start, s), e: Math.min(clip.end, e) })).filter((p) => p.e - p.s > 0.05);
+  if (!parts.length) {
+    auto = true;
+    const n = Math.max(1, Math.round(len / CHUNK_S));
+    parts = Array.from({ length: n }, (_, k) => ({ s: clip.start + (len * k) / n, e: clip.start + (len * (k + 1)) / n }));
+  }
+  parts = parts.map((p, i) => {
+    const prev = parts[i - 1];
+    const next = parts[i + 1];
+    const a = Math.max(clip.start, auto ? p.s : p.s - 0.3, prev ? (prev.e + p.s) / 2 : -Infinity);
+    const b = Math.min(clip.end, auto ? p.e : p.e + 0.4, next ? (p.e + next.s) / 2 : Infinity);
+    return { ...p, a, b };
+  });
+  return { parts, auto };
+}
+
 export const laneColor = (i) => PALETTE[i % PALETTE.length];
 
 /** A character's colour: the colour of the player voicing them, or a fixed one if nobody is. */

@@ -503,3 +503,17 @@ body.tv .cue-badge { display: none; }
 .practice .row { justify-content: center; width: 100%; }
 .practice.on { justify-items: stretch; }
 .practice.on > .row .hint { margin: 0; }
+
+/* Line by line */
+.line-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.line-head span { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 0.9em; }
+.rec-card p.part-who { margin: 0; font-weight: 600; color: var(--paper); }
+.dots { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin: 2px 0; }
+.dot {
+  min-width: 30px; height: 30px; padding: 0 6px; border-radius: 15px; border: 2px solid var(--line); background: transparent;
+  color: inherit; font: inherit; font-size: 0.8rem; font-weight: 700; cursor: pointer; touch-action: manipulation;
+}
+.dot.got { background: #2e8b57; border-color: #2e8b57; color: #fff; }
+.dot.cur { outline: 3px solid var(--gold); outline-offset: 1px; }
+.dot:disabled { cursor: default; opacity: 0.85; }
+.rec-card .row.center .btn { flex: 0 0 auto; }

@@ -9,6 +9,7 @@ import { Server } from 'socket.io';
 import QRCode from 'qrcode';
 import { RoomManager, cleanName } from './rooms.js';
 import { searchEnabled, searchYouTube } from './youtube.js';
+import { readPcm16, wavBuffer, splicePcm } from './wav.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -140,6 +141,55 @@ app.post(
   },
 );
 
+// ---- line by line as a group: one line at a time is patched into the player's take
+
+app.post(
+  '/api/rooms/:code/pieces',
+  express.raw({ type: () => true, limit: '8mb' }),
+  async (req, res) => {
+    const room = rooms.get(req.params.code);
+    if (!room) return res.status(404).json({ error: 'Room not found.' });
+    const pid = String(req.get('x-player-id') || '');
+    const token = String(req.get('x-player-token') || '');
+    const roundId = String(req.get('x-round-id') || '');
+    const recId = String(req.get('x-rec-id') || '');
+    const at = Number(req.get('x-at'));
+    const player = room.players.get(pid);
+    if (!player || player.token !== token) return res.status(403).json({ error: 'Not allowed.' });
+    const piece = readPcm16(req.body);
+    if (!piece || !piece.data.length || piece.data.length / piece.rate > 60 || !(at >= 0)) {
+      return res.status(400).json({ error: "That recording didn't come through right." });
+    }
+    const problem = room.canAcceptPiece(pid, roundId, recId);
+    if (problem) return res.status(409).json({ error: problem });
+    const r = room.round;
+    const total = Math.max(1, Math.round((r.clip.end - r.clip.start) * piece.rate));
+    const start = Math.round(at * piece.rate);
+    if (start >= total) return res.status(400).json({ error: "That line isn't in the scene." });
+    let base = new Int16Array(total);
+    const old = r.takes[pid];
+    if (old) {
+      try {
+        const prev = readPcm16(await fs.readFile(path.join(room.dir, old.file)));
+        if (prev && prev.rate === piece.rate) base.set(prev.data.subarray(0, total));
+      } catch {}
+    }
+    base = splicePcm(base, piece.data, start, piece.rate);
+    const file = `${roundId}-${pid}-${crypto.randomBytes(6).toString('hex')}.wav`;
+    try {
+      await fs.writeFile(path.join(room.dir, file), wavBuffer(piece.rate, base));
+    } catch {
+      return res.status(500).json({ error: 'Could not save that line. Try again.' });
+    }
+    if (room.canAcceptPiece(pid, roundId, recId)) {
+      fs.rm(path.join(room.dir, file), { force: true }).catch(() => {});
+      return res.status(409).json({ error: 'That line moved on while uploading.' });
+    }
+    room.addPiece(pid, file, Math.round((total / piece.rate) * 100) / 100);
+    res.json({ ok: true });
+  },
+);
+
 app.get('/takes/:code/:file', (req, res) => {
   const room = rooms.get(req.params.code);
   const file = req.params.file;
@@ -256,6 +306,16 @@ io.on('connection', (socket) => {
     const at = Number(p.at);
     if (!Number.isFinite(t) || !Number.isFinite(at)) return;
     socket.to(room.channel).emit('clock', { roundId: room.round.id, playing: !!p.playing, t, at });
+  });
+
+  // The main screen finished playing a line in "line by line, together".
+  socket.on('gEnded', (p) => {
+    const { code, playerId, kind } = socket.data || {};
+    const room = rooms.get(code);
+    if (!room || !room.round || p?.roundId !== room.round.id) return;
+    if (!(kind === 'screen' || (kind === 'player' && playerId === room.hostId))) return;
+    if (limited(`gEnded:${socket.id}`, 10, 1000)) return;
+    room.groupEnded(Number(p.playId));
   });
 
   socket.on('act', (payload, ack) => {

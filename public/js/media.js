@@ -457,6 +457,14 @@ export class Stage {
     else this.video.muted = false;
   }
 
+  isMuted() {
+    try {
+      return this.kind === 'youtube' ? !!this.yt?.isMuted() : this.video.muted;
+    } catch {
+      return false;
+    }
+  }
+
   /** Current video time in seconds, smoothed so it advances between YouTube's coarse updates. */
   time() {
     if (this.kind === 'file') return this.video.currentTime;

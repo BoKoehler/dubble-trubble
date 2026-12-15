@@ -22,6 +22,62 @@ const IDLE_MS = 20 * 60 * 1000; // empty room lifetime
 const MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const HOST_GRACE_MS = 45 * 1000; // host away this long -> next player becomes host
 const TOGETHER_COUNTDOWN_MS = 4500;
+const GROUP_COUNTDOWN_MS = 3000;
+const CHUNK_S = 5; // scenes with no marked lines are split into parts this long
+export const RECORDING_MODES = ['lines', 'group', 'turns', 'together'];
+
+/** Sort, join pieces closer than `gap` seconds (same as the client's cue track). */
+function mergeSegs(segs, gap = 0.35, minLen = 0.15) {
+  const sorted = segs.filter(([a, b]) => b > a).map(([a, b]) => [a, b]).sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const seg of sorted) {
+    const last = out[out.length - 1];
+    if (last && seg[0] <= last[1] + gap) last[1] = Math.max(last[1], seg[1]);
+    else out.push(seg);
+  }
+  return out.filter(([a, b]) => b - a >= minLen);
+}
+const r2 = (v) => Math.round(v * 100) / 100;
+
+/**
+ * The parts of a scene for line-by-line-as-a-group: every marked line of a cast character,
+ * plus ~5 s chunks (voiced together) for anyone whose character has no marked lines.
+ * Each part keeps a slightly padded range a..b of the recording, never past halfway to
+ * the same performers' next or previous part.
+ */
+export function groupParts(round) {
+  const { clip, cast } = round;
+  const parts = [];
+  const marked = new Set();
+  for (const c of round.characters) {
+    const pids = c.playerIds.filter((pid) => cast.includes(pid));
+    if (!pids.length) continue;
+    const segs = mergeSegs(round.lines.filter((l) => l.c === c.id).map((l) => [l.s, l.e]));
+    if (segs.length) marked.add(c.id);
+    for (const [s, e] of segs) parts.push({ s, e, c: c.id, pids });
+  }
+  const unmarked = cast.filter((pid) => {
+    const mine = round.characters.filter((c) => c.playerIds.includes(pid));
+    return !mine.length || mine.some((c) => !marked.has(c.id));
+  });
+  if (unmarked.length) {
+    const len = clip.end - clip.start;
+    const n = Math.max(1, Math.round(len / CHUNK_S));
+    for (let k = 0; k < n; k++) parts.push({ s: clip.start + (len * k) / n, e: clip.start + (len * (k + 1)) / n, c: null, pids: unmarked });
+  }
+  parts.sort((x, y) => x.s - y.s || x.e - y.e);
+  const keyOf = (p) => p.c || '*';
+  return parts.map((p, i) => {
+    const same = parts.filter((q) => keyOf(q) === keyOf(p));
+    const k = same.indexOf(p);
+    const prev = same[k - 1];
+    const next = same[k + 1];
+    const chunk = !p.c;
+    const a = Math.max(clip.start, chunk ? p.s : p.s - 0.3, prev ? (prev.e + p.s) / 2 : -Infinity);
+    const b = Math.min(clip.end, chunk ? p.e : p.e + 0.4, next ? (p.e + next.s) / 2 : Infinity);
+    return { n: i, s: r2(p.s), e: r2(p.e), a: r2(a), b: r2(b), c: p.c, pids: p.pids };
+  });
+}
 
 const rand = (bytes) => crypto.randomBytes(bytes).toString('hex');
 
@@ -134,7 +190,7 @@ export class Room {
     this.players = new Map(); // id -> player
     this.screens = new Set(); // socket ids of TV screens
     this.hostId = null;
-    this.settings = { playback: 'screen', recording: 'turns' };
+    this.settings = { playback: 'screen', recording: 'lines' };
     this.phase = 'lobby';
     this.picking = false;
     this.round = null;
@@ -220,10 +276,12 @@ export class Room {
     if (!player.connected) {
       this.touch();
       const r = this.round;
-      if (this.phase === 'record' && r && r.takes[player.id] && r.status[player.id] !== 'done') {
+      if (this.phase === 'record' && r && r.takes[player.id] && r.status[player.id] !== 'done' && this.settings.recording !== 'group') {
         r.status[player.id] = 'done';
         this.checkRecordDone();
       }
+      this.checkGroupTake();
+      this.maybeStartGroup();
       if (player.id === this.hostId) {
         clearTimeout(this.hostTimer);
         this.hostTimer = setTimeout(() => this.migrateHost(), HOST_GRACE_MS);
@@ -258,6 +316,7 @@ export class Room {
     this.players.delete(id);
     if (this.round) {
       for (const c of this.round.characters) c.playerIds = c.playerIds.filter((x) => x !== id);
+      if (this.round.group) for (const p of this.round.group.parts) p.pids = p.pids.filter((x) => x !== id);
       this.round.watched.delete(id);
       if (this.round.cast.includes(id) && !this.round.takes[id]) {
         this.round.status[id] = 'skipped';
@@ -333,6 +392,119 @@ export class Room {
     }
   }
 
+  // ---------- line by line, as a group ----------
+
+  /** Everyone voicing the current part is ready (or the host says go): start the take. */
+  maybeStartGroup(force = false) {
+    const r = this.round;
+    const g = r?.group;
+    if (this.phase !== 'record' || !g || g.step === 'rec') return;
+    const part = g.parts[g.i];
+    const live = part.pids.filter((pid) => r.cast.includes(pid) && this.players.get(pid)?.connected && r.status[pid] !== 'skipped');
+    const ready = live.filter((pid) => r.status[pid] === 'ready');
+    if (!ready.length || (!force && ready.length < live.length)) return;
+    g.step = 'rec';
+    g.recId = ++this.seq;
+    g.playId = ++this.seq;
+    g.goAt = Date.now() + GROUP_COUNTDOWN_MS;
+    g.takers = ready;
+    g.got = {};
+    clearTimeout(this.groupTimer);
+    clearTimeout(this.groupPlayTimer);
+    // If a phone never reports back (frozen, lost signal), don't leave everyone stuck.
+    const waitMs = GROUP_COUNTDOWN_MS + (part.b - part.a + 6) * 1000 + 30000;
+    const recId = g.recId;
+    this.groupTimer = setTimeout(() => {
+      if (this.round !== r || r.group?.recId !== recId || r.group.step !== 'rec') return;
+      for (const pid of g.takers) if (!(pid in g.got)) {
+        g.got[pid] = false;
+        if (['ready', 'recording'].includes(r.status[pid])) r.status[pid] = 'waiting';
+      }
+      this.checkGroupTake();
+      this.changed();
+    }, waitMs);
+  }
+
+  /** The main screen finished playing the line (or the replay): back to waiting. */
+  groupEnded(playId) {
+    const g = this.round?.group;
+    if (this.phase !== 'record' || !g || !['hear', 'replay'].includes(g.step) || g.playId !== playId) return;
+    clearTimeout(this.groupPlayTimer);
+    g.step = 'idle';
+    g.playId = ++this.seq;
+    this.changed();
+  }
+
+  /** If the main screen never says the line finished playing (closed, stuck on "tap to hear"), move on anyway. */
+  groupPlayWatch() {
+    clearTimeout(this.groupPlayTimer);
+    const r = this.round;
+    const g = r?.group;
+    if (!g || !['hear', 'replay'].includes(g.step)) return;
+    const p = g.parts[g.i];
+    const len = g.step === 'hear' ? p.e - p.s + 1.5 : p.b - p.a + 2.1;
+    const playId = g.playId;
+    this.groupPlayTimer = setTimeout(() => this.groupEnded(playId), (len + 25) * 1000);
+  }
+
+  /** All the takers' pieces are in (or they dropped out): play the part back for everyone. */
+  checkGroupTake() {
+    const r = this.round;
+    const g = r?.group;
+    if (this.phase !== 'record' || !g || g.step !== 'rec') return;
+    const pending = g.takers.filter((pid) => !(pid in g.got) && this.players.get(pid)?.connected && r.status[pid] !== 'skipped');
+    if (pending.length) return;
+    clearTimeout(this.groupTimer);
+    clearTimeout(this.groupPlayTimer);
+    const any = g.takers.some((pid) => g.got[pid] === true);
+    if (any) g.done[g.i] = true;
+    g.step = any ? 'replay' : 'idle';
+    g.goAt = null;
+    g.playId = ++this.seq;
+    this.groupPlayWatch();
+  }
+
+  groupMove(i) {
+    const r = this.round;
+    const g = r.group;
+    g.i = i;
+    g.step = 'idle';
+    g.playId = ++this.seq;
+    for (const pid of r.cast) if (r.status[pid] === 'ready') r.status[pid] = 'waiting';
+  }
+
+  finishGroup() {
+    const r = this.round;
+    if (!Object.keys(r.takes).length) return 'Nobody has recorded a line yet.';
+    clearTimeout(this.groupTimer);
+    clearTimeout(this.groupPlayTimer);
+    r.group.step = 'idle';
+    for (const pid of r.cast) r.status[pid] = r.takes[pid] ? 'done' : 'skipped';
+    this.checkRecordDone();
+    return null;
+  }
+
+  canAcceptPiece(pid, roundId, recId) {
+    const r = this.round;
+    if (!r || r.id !== roundId || this.phase !== 'record') return 'That scene is over.';
+    const g = r.group;
+    if (!g || g.step !== 'rec' || String(g.recId) !== String(recId)) return 'That line has moved on.';
+    if (!g.takers.includes(pid) || pid in g.got) return "That wasn't your line.";
+    return null;
+  }
+
+  addPiece(pid, file, duration) {
+    const r = this.round;
+    const old = r.takes[pid];
+    if (old) fs.rm(path.join(this.dir, old.file), { force: true }, () => {});
+    r.takes[pid] = { file, duration, v: ++this.seq };
+    r.group.got[pid] = true;
+    if (['ready', 'recording'].includes(r.status[pid])) r.status[pid] = 'waiting';
+    this.touch();
+    this.checkGroupTake();
+    this.changed();
+  }
+
   checkRecordDone() {
     const r = this.round;
     if (this.phase !== 'record' || !r) return;
@@ -344,6 +516,9 @@ export class Room {
   beginPremiere() {
     const r = this.round;
     if (!r) return;
+    clearTimeout(this.groupTimer);
+    clearTimeout(this.groupPlayTimer);
+    if (r.group) r.group.step = 'idle';
     this.phase = 'premiere';
     if (!this.history.includes(r)) {
       this.history.push(r);
@@ -388,7 +563,7 @@ export class Room {
         const e = hostOnly();
         if (e) return e;
         if (a.playback && ['screen', 'all'].includes(a.playback)) this.settings.playback = a.playback;
-        if (a.recording && ['turns', 'together'].includes(a.recording)) {
+        if (a.recording && RECORDING_MODES.includes(a.recording)) {
           if (this.phase === 'record') return "Can't change that mid-recording.";
           this.settings.recording = a.recording;
         }
@@ -495,6 +670,8 @@ export class Room {
         r.recAt = {};
         r.order = this.computeOrder(r);
         r.goAt = null;
+        r.group = this.settings.recording === 'group' ? { parts: groupParts(r), i: 0, step: 'idle', recId: 0, playId: ++this.seq, goAt: null, takers: [], got: {} } : null;
+        if (r.group) r.group.done = r.group.parts.map(() => false);
         this.phase = 'record';
         break;
       }
@@ -503,6 +680,17 @@ export class Room {
         if (a.roundId && a.roundId !== r.id) return null;
         if (!['waiting', 'ready', 'recording', 'review'].includes(a.status)) return 'Bad status.';
         if (r.status[playerId] === 'skipped') return 'The host skipped you for this scene.';
+        const g = r.group;
+        if (g) {
+          // Line by line as a group: only the people voicing the current line get ready.
+          if (a.status === 'review') return null;
+          if (a.status === 'ready' && (g.step === 'rec' || !g.parts[g.i].pids.includes(playerId))) return g.step === 'rec' ? 'Wait until this take is done.' : "It's not your line.";
+          r.status[playerId] = a.status;
+          if (a.status === 'waiting' && g.step === 'rec' && g.takers.includes(playerId) && !(playerId in g.got)) g.got[playerId] = false;
+          this.checkGroupTake();
+          this.maybeStartGroup();
+          break;
+        }
         // Reopening a saved take to fix it waits while someone else is mid-take (their mic would hear you).
         if (r.status[playerId] === 'done' && a.status !== 'waiting' && this.settings.recording === 'turns') {
           const busy = r.cast.find((pid) => pid !== playerId && ['ready', 'recording'].includes(r.status[pid]));
@@ -518,8 +706,43 @@ export class Room {
       case 'goNow': {
         const e = hostOnly();
         if (e) return e;
-        if (this.phase !== 'record' || !r || this.settings.recording !== 'together') return null;
+        if (this.phase !== 'record' || !r) return null;
+        if (r.group) {
+          this.maybeStartGroup(true);
+          break;
+        }
+        if (this.settings.recording !== 'together') return null;
         if (!r.goAt || r.goAt < Date.now() - 2000) r.goAt = Date.now() + TOGETHER_COUNTDOWN_MS;
+        break;
+      }
+      case 'gHear':
+      case 'gReplay':
+      case 'gStop': {
+        const g = r?.group;
+        if (this.phase !== 'record' || !g) return null;
+        if (!isHost && !r.cast.includes(playerId)) return null;
+        if (g.step === 'rec') return 'Wait until the take is done.';
+        if (a.type === 'gReplay' && !g.done[g.i]) return 'Nobody has recorded this line yet.';
+        g.step = a.type === 'gHear' ? 'hear' : a.type === 'gReplay' ? 'replay' : 'idle';
+        g.playId = ++this.seq;
+        this.groupPlayWatch();
+        break;
+      }
+      case 'gGo':
+      case 'gNext': {
+        const e = hostOnly();
+        if (e) return e;
+        const g = r?.group;
+        if (this.phase !== 'record' || !g) return null;
+        if (g.step === 'rec') return 'Wait until the take is done.';
+        const i = a.type === 'gNext' ? g.i + 1 : Math.round(Number(a.i));
+        if (a.type === 'gNext' && i >= g.parts.length) {
+          const err = this.finishGroup();
+          if (err) return err;
+          break;
+        }
+        if (!(i >= 0 && i < g.parts.length)) return null;
+        this.groupMove(i);
         break;
       }
       case 'skip': {
@@ -528,6 +751,8 @@ export class Room {
         if (this.phase !== 'record' || !r || !r.cast.includes(a.playerId)) return null;
         if (r.status[a.playerId] !== 'done') r.status[a.playerId] = 'skipped';
         this.maybeStartTogether();
+        this.checkGroupTake();
+        this.maybeStartGroup();
         this.checkRecordDone();
         if (this.phase === 'record' && r.cast.every((pid) => r.status[pid] === 'skipped')) {
           this.changed();
@@ -570,6 +795,8 @@ export class Room {
       case 'nextScene': {
         const e = hostOnly();
         if (e) return e;
+        clearTimeout(this.groupTimer);
+        clearTimeout(this.groupPlayTimer);
         if (r && !this.history.includes(r)) this.discardRoundFiles(r);
         this.round = null;
         this.premiere = null;
@@ -651,6 +878,9 @@ export class Room {
       takes,
       goAt: r.goAt,
       lines: r.lines,
+      group: r.group
+        ? { parts: r.group.parts, i: r.group.i, step: r.group.step, recId: r.group.recId, playId: r.group.playId, goAt: r.group.goAt, takers: r.group.takers, got: Object.keys(r.group.got), done: r.group.done }
+        : null,
     };
   }
 
@@ -693,6 +923,8 @@ export class Room {
 
   dispose() {
     clearTimeout(this.hostTimer);
+    clearTimeout(this.groupTimer);
+    clearTimeout(this.groupPlayTimer);
     this.io.to(this.channel).emit('roomClosed');
     this.io.in(this.channel).socketsLeave(this.channel);
     fs.rm(this.dir, { recursive: true, force: true }, () => {});

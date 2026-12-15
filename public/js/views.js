@@ -36,6 +36,21 @@ function rolesOf(round, pid) {
   return round.characters.filter((c) => c.playerIds.includes(pid)).map((c) => c.name);
 }
 
+export const REC_MODES = {
+  lines: ['🎯 Line by line', 'Each of you does your own lines on your own phone: hear it, record it, redo it till it’s perfect.'],
+  group: ['👥 Line by line, together', 'The scene goes one line at a time for everyone, and each line replays on the main screen.'],
+  turns: ['🎙️ Whole scene, take turns', 'One at a time, hearing the earlier takes.'],
+  together: ['👯 Whole scene, all at once', 'Everyone records at the same moment. Best remote or with earbuds.'],
+};
+const recLabel = (r) => (REC_MODES[r.settings.recording] || REC_MODES.lines)[0];
+
+/** Who's on a line in "line by line, together": "Hero (Sam)" or "Everyone together (Sam & Jo)". */
+export function partWho(room, round, p) {
+  const names = p.pids.map((id) => nameOf(room, id));
+  const who = names.length > 3 ? 'everyone' : names.join(' & ') || 'nobody';
+  return p.c ? `${round.characters.find((c) => c.id === p.c)?.name || '?'} (${who})` : `Everyone together (${who})`;
+}
+
 function rolesText(round, pid) {
   const r = rolesOf(round, pid);
   return r.length ? r.join(' & ') : 'extras & sound effects';
@@ -98,7 +113,7 @@ export function home(S) {
       <ol class="how">
         <li><b>Pick a scene</b> from YouTube.</li>
         <li><b>Watch it</b> once with the real sound.</li>
-        <li><b>Grab a character</b> and record your lines.</li>
+        <li><b>Grab a character</b> and record it, line by line.</li>
         <li><b>Premiere!</b> Watch everyone's voices together.</li>
       </ol>
     </div>`;
@@ -194,8 +209,7 @@ function settingsCard(S, d) {
       </div>
       <h3>How do we record?</h3>
       <div class="opts">
-        ${opt('recording', 'turns', '🎙️ Take turns', 'One at a time, hearing the earlier takes. Best in the same room.')}
-        ${opt('recording', 'together', '👯 All at once', 'Everyone records at the same moment. Best remote or with earbuds.')}
+        ${Object.entries(REC_MODES).map(([k, [title, sub]]) => opt('recording', k, title, sub)).join('')}
       </div>
     </section>`;
 }
@@ -230,7 +244,7 @@ function lobby(S, d) {
           : `<div class="waiting">${r.picking ? `🎬 <b>${esc(host?.name)}</b> is picking a scene…` : `Waiting for <b>${esc(host?.name || 'the host')}</b> to pick a scene…`}</div>`
       }
     </div>
-    ${!d.isHost ? `<p class="hint center">${r.settings.playback === 'all' ? '📱 Every phone plays the video' : '📺 One main screen plays the video'} · ${r.settings.recording === 'turns' ? '🎙️ Taking turns' : '👯 Recording all at once'}</p>` : ''}
+    ${!d.isHost ? `<p class="hint center">${r.settings.playback === 'all' ? '📱 Every phone plays the video' : '📺 One main screen plays the video'} · ${recLabel(r)}</p>` : ''}
     ${history(S, d)}
     ${d.isHost && !r.screenCount ? '<p class="tip">💡 Got a TV or laptop? Open this site on it, tap <b>TV screen</b> and enter the code. Everyone watches there.</p>' : ''}`;
 }
@@ -474,6 +488,7 @@ function reviewCard(S, d, round) {
       ${btn('↺ Redo all', 'rec-redo', { cls: 'ghost grow' })}
     </div>
     ${btn(rec.fixing ? '✓ Save the fixed take' : '✓ Use this take', 'rec-keep', { cls: 'primary big' })}
+    ${rec.lines ? btn('↩ Back to my lines', 'lines-back', { cls: 'link quiet', disabled: listening }) : ''}
     ${rec.fixing ? btn('Keep my saved take', 'rec-keep-saved', { cls: 'link quiet' }) : ''}</div>`;
 }
 
@@ -519,7 +534,7 @@ function cast(S, d) {
       ${
         d.isHost
           ? `<div class="row">${btn('🎲 Random', 'shuffle', { cls: 'ghost grow' })}${btn('✏️ Edit', 'edit-chars', { cls: 'ghost grow' })}${btn('↩ Rewatch', 'back-preview', { cls: 'ghost grow' })}</div>
-             <div class="mode-line">Recording: <button class="link" data-act="toggle-recording">${r.settings.recording === 'turns' ? '🎙️ Take turns' : '👯 All at once'} (change)</button></div>
+             <div class="mode-line">Recording: <button class="link" data-act="toggle-recording">${recLabel(r)} (change)</button></div>
              ${btn('🎙️ Start recording', 'start-rec', { cls: 'primary big' })}
              ${btn('🔄 Pick a different scene', 'scrap-scene', { cls: 'link quiet' })}`
           : `<div class="waiting">Waiting for <b>${esc(nameOf(r, r.hostId))}</b> to start recording…</div>`
@@ -587,8 +602,9 @@ function recControls(S, d) {
   const r = S.room;
   const round = r.round;
   const rec = S.rec;
-  const together = r.settings.recording === 'together';
+  const mode = r.settings.recording;
   const roles = rolesText(round, d.pid);
+  const lineTake = rec.punch && (rec.punch.line != null || rec.punch.group);
   const othersDone = Object.keys(round.takes).filter((pid) => pid !== d.pid).length;
   const backingToggle =
     othersDone > 0
@@ -597,33 +613,41 @@ function recControls(S, d) {
   const myStatus = round.status[d.pid];
 
   if (myStatus === 'skipped') return `<div class="waiting">⏭️ The host skipped you for this scene.</div>`;
+  if (round.group && ['idle', 'done'].includes(rec.state)) return groupCard(S, d, round);
+  if (rec.inLines && ['lines', 'hearing', 'replaying'].includes(rec.state)) return lineCard(S, d, round);
 
   switch (rec.state) {
     case 'arming':
       return `<div class="rec-card"><b>Starting your mic…</b><p class="hint">If your phone asks, tap <b>Allow</b>.</p>
         ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     case 'armed': {
+      if (rec.punch?.group) {
+        const p = round.group?.parts[round.group.i];
+        const wait = (p?.pids || []).filter((pid) => pid !== d.pid && playerById(r, pid)?.connected && round.status[pid] !== 'ready' && round.status[pid] !== 'skipped');
+        return `<div class="rec-card"><b>✋ You're ready!</b><p>${wait.length ? `Waiting for ${wait.map((id) => esc(nameOf(r, id))).join(' & ')}…` : 'Starting…'} Say something to test your mic:</p>${meter()}
+          ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
+      }
       const live = round.cast.filter((pid) => playerById(r, pid)?.connected && !['done', 'skipped'].includes(round.status[pid]) && !round.takes[pid]);
       const ready = live.filter((pid) => round.status[pid] === 'ready').length;
       return `<div class="rec-card"><b>✋ You're ready!</b><p>Waiting for everyone (${ready}/${live.length} ready). Say something to test your mic:</p>${meter()}
         ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     }
     case 'countdown':
-      return `<div class="rec-card"><b>${rec.punch ? 'Redoing one part. Get ready…' : 'Get ready…'}</b><p>You're <b>${esc(roles)}</b>.</p>${strip('live')}${cueNext()}${meter()}</div>`;
+      return `<div class="rec-card"><b>${lineTake ? 'Your line. Get ready…' : rec.punch ? 'Redoing one part. Get ready…' : 'Get ready…'}</b><p>You're <b>${esc(roles)}</b>.</p>${strip('live')}${cueNext()}${meter()}</div>`;
     case 'recording':
-      return `<div class="rec-card live"><b>🔴 ${rec.punch ? 'Redoing one part' : 'Recording'}. You're ${esc(roles)}</b>
+      return `<div class="rec-card live"><b>🔴 ${lineTake ? 'Recording your line' : rec.punch ? 'Redoing one part' : 'Recording'}. You're ${esc(roles)}</b>
         ${strip('live')}${cueNext()}
         <div class="progress"><i id="rec-progress"></i></div>${meter()}${captionNote(S, round)}
         ${btn('Stop & cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     case 'processing':
-      return `<div class="rec-card"><b>${rec.base ? 'Patching it in…' : 'Cutting your take…'}</b></div>`;
+      return `<div class="rec-card"><b>${lineTake ? 'Got it…' : rec.base ? 'Patching it in…' : 'Cutting your take…'}</b></div>`;
     case 'review':
     case 'listening':
       return reviewCard(S, d, round);
     case 'uploading':
-      return `<div class="rec-card"><b>Saving your take…</b></div>`;
+      return `<div class="rec-card"><b>${rec.punch?.group ? 'Sending your line…' : 'Saving your take…'}</b></div>`;
     case 'error':
-      return `<div class="rec-card"><div class="error">${esc(rec.error)}</div>${btn('Try again', 'rec-arm', { cls: 'primary big' })}</div>`;
+      return `<div class="rec-card"><div class="error">${esc(rec.error)}</div>${btn('Try again', round.group ? 'g-ready' : 'rec-arm', { cls: 'primary big' })}</div>`;
     case 'done':
     default:
       break;
@@ -635,7 +659,21 @@ function recControls(S, d) {
       ${canFix ? `<div class="cta">${btn('✏️ Fix part of my take', 'rec-fix', { cls: 'ghost small' })}</div>` : ''}`;
   }
 
-  if (!together) {
+  if (mode === 'lines') {
+    const parts = S.cue?.parts;
+    const n = parts?.parts.length || 0;
+    return `<div class="rec-card yourturn"><b>🎯 You're ${esc(roles)}</b>
+      <p>${parts?.auto ? `No lines are marked for you, so the scene is split into <b>${plural(n, 'part')}</b> of about 5 seconds.` : `You've got <b>${plural(n, 'line')}</b>.`}
+        For each one: 👂 hear the original, 🎙️ record it, and it plays straight back with your voice. Go again till it's perfect!</p>
+      ${cueSummary(S, d, round)}
+      ${subsToggle(S, round)}
+      ${backingToggle}
+      ${btn('🎬 Start, line by line', 'lines-start', { cls: 'primary big' })}
+      ${btn('Record the whole scene in one go instead', 'rec-arm', { cls: 'link quiet' })}
+      ${practice(S, d, round)}</div>`;
+  }
+
+  if (mode === 'turns') {
     const turn = round.turn;
     if (turn !== d.pid) {
       const ahead = round.order.slice(0, round.order.indexOf(d.pid)).filter((pid) => !['done', 'skipped'].includes(round.status[pid])).length;
@@ -666,6 +704,105 @@ function recControls(S, d) {
     ${practice(S, d, round)}</div>`;
 }
 
+/** Numbered dots, one per line: green once recorded. */
+function dots(got, cur, act, enabled) {
+  if (got.length < 2 || got.length > 40) return '';
+  return `<div class="dots">${got
+    .map(
+      (g, i) =>
+        `<button type="button" class="dot ${g ? 'got' : ''} ${i === cur ? 'cur' : ''}" ${enabled ? `data-act="${act}" data-arg="${i}"` : 'disabled'} aria-label="Line ${i + 1}${g ? ', recorded' : ''}">${i + 1}</button>`,
+    )
+    .join('')}</div>`;
+}
+
+function lineCard(S, d, round) {
+  const rec = S.rec;
+  const L = rec.lines;
+  const p = L.parts[L.i];
+  const n = L.parts.length;
+  const got = L.got[L.i];
+  const last = L.i === n - 1;
+  const busy = rec.state !== 'lines';
+  const what = L.auto ? 'part' : 'line';
+  const start = round.clip.start;
+  const say =
+    rec.state === 'hearing'
+      ? '👂 This is how the original goes…'
+      : rec.state === 'replaying'
+        ? '▶ Your version…'
+        : got
+          ? 'Happy with it? If not, go again!'
+          : `👂 Hear how it goes, then 🎙️ record it. The scene starts a couple of seconds early so you can get ready.`;
+  return `<div class="rec-card line-card">
+    <div class="line-head"><b>${what === 'part' ? 'Part' : 'Line'} ${L.i + 1} of ${n}</b><span>${fmt(Math.round(p.s - start))}–${fmt(Math.round(p.e - start))}</span></div>
+    ${strip('lines')}
+    ${dots(L.got, L.i, 'line-go', !busy)}
+    <p class="hint center">${say}</p>
+    ${
+      busy
+        ? btn('■ Stop', 'line-stop', { cls: 'big' })
+        : got
+          ? `<div class="row">${btn('▶ Play mine', 'line-play', { cls: 'grow' })}${btn('↺ Again', 'line-rec', { cls: 'grow' })}</div>
+             ${btn(last ? '✓ Done! Hear the whole thing' : `✓ Next ${what} →`, 'line-next', { cls: 'primary big' })}`
+          : `<div class="row">${btn('👂 Hear it', 'line-hear', { cls: 'grow' })}${btn('🎙️ Record it', 'line-rec', { cls: 'primary grow' })}</div>`
+    }
+    <div class="row center">
+      ${got && !busy ? btn('👂 Hear the original', 'line-hear', { cls: 'link quiet' }) : ''}
+      ${!got && !busy && (!last || L.got.some(Boolean)) ? btn(last ? 'Skip & finish' : `Skip this ${what}`, 'line-next', { cls: 'link quiet' }) : ''}
+      ${L.got.some(Boolean) && (!last || got) ? btn('Finish & review', 'line-finish', { cls: 'link quiet', disabled: busy }) : ''}
+    </div>
+    ${!got ? '<p class="hint small center">🎧 Others recording near you? Use earbuds for <b>Hear it</b>.</p>' : ''}
+  </div>`;
+}
+
+function groupCard(S, d, round) {
+  const r = S.room;
+  const g = round.group;
+  const p = g.parts[g.i];
+  const n = g.parts.length;
+  const last = g.i === n - 1;
+  const mine = p.pids.includes(d.pid);
+  const live = p.pids.filter((pid) => playerById(r, pid)?.connected && round.status[pid] !== 'skipped');
+  const ready = live.filter((pid) => round.status[pid] === 'ready');
+  const notReady = live.filter((pid) => round.status[pid] !== 'ready');
+  const names = (ids) => ids.map((id) => (id === d.pid ? 'you' : esc(nameOf(r, id)))).join(' & ');
+  const where = d.playsHere ? '' : ' on the main screen';
+  const done = g.done[g.i];
+  const start = round.clip.start;
+  let status;
+  if (g.step === 'hear') status = `👂 Playing the original line${where}…`;
+  else if (g.step === 'rec') status = `🔴 ${names(g.takers)} ${g.takers.length > 1 || g.takers[0] === d.pid ? 'are' : 'is'} recording…`;
+  else if (g.step === 'replay') status = `▶ Playing it back${where}…`;
+  else if (done) status = '✅ Got it! Go again, or move on to the next line.';
+  else if (mine) status = `🎙️ Your line! Hear it first, then tap <b>I'm ready</b>.${ready.length ? ` (${names(ready)} ready)` : ''}`;
+  else status = notReady.length ? `Waiting for ${names(notReady)} to get ready…` : 'Starting…';
+  const playing = g.step === 'hear' || g.step === 'replay';
+  const canCtl = d.isHost || round.cast.includes(d.pid);
+  return `<div class="rec-card group-card ${mine ? 'yourturn' : ''}">
+    <div class="line-head"><b>Line ${g.i + 1} of ${n}</b><span>${fmt(Math.round(p.s - start))}–${fmt(Math.round(p.e - start))}</span></div>
+    <p class="part-who">${esc(partWho(r, round, p))}</p>
+    ${strip('group')}
+    ${dots(g.done, g.i, 'g-go', d.isHost && g.step !== 'rec')}
+    <p class="hint center">${status}</p>
+    ${mine && g.step !== 'rec' ? btn(done ? "↺ Again, I'm ready" : "🎙️ I'm ready", 'g-ready', { cls: 'primary big' }) : ''}
+    ${
+      canCtl && g.step !== 'rec'
+        ? `<div class="row">${playing ? btn('■ Stop', 'g-stop', { cls: 'grow' }) : `${btn('👂 Hear it', 'g-hear', { cls: 'ghost grow' })}${btn('▶ Replay', 'g-replay', { cls: 'ghost grow', disabled: !done })}`}</div>`
+        : ''
+    }
+    ${
+      d.isHost
+        ? `<div class="row">
+            ${btn('← Back', 'g-go', { cls: 'ghost small', arg: g.i - 1, disabled: g.i === 0 || g.step === 'rec' })}
+            ${btn(last ? '🎬 Finish & premiere' : done ? 'Next line →' : 'Skip this line →', 'g-next', { cls: `${done ? 'primary' : 'ghost'} grow`, disabled: g.step === 'rec' })}
+          </div>
+          ${ready.length && notReady.length && g.step !== 'rec' ? btn(`Start now with ${names(ready)}`, 'go-now', { cls: 'link quiet' }) : ''}`
+        : ''
+    }
+    ${mine ? subsToggle(S, round) : ''}
+  </div>`;
+}
+
 function noSound(S, round) {
   return round.clip.source === 'youtube' && S.prefs.subs
     ? "The scene plays with no sound, but the original subtitles show so you know when people talk."
@@ -678,11 +815,12 @@ function record(S, d) {
   const inCast = round.cast.includes(d.pid);
   const takes = Object.keys(round.takes).length;
   const together = r.settings.recording === 'together';
+  const turns = r.settings.recording === 'turns';
   const anyReady = round.cast.some((pid) => round.status[pid] === 'ready');
   return `
     <div class="phase-head"><span class="step">3 / 4</span><h2>Record</h2></div>
     ${inCast ? recControls(S, d) : '<div class="waiting">You joined mid-scene, so you\'re in the audience for this one. You\'ll be in the next scene!</div>'}
-    <h3>${together ? 'Cast' : 'Recording order'}</h3>
+    <h3>${turns ? 'Recording order' : 'Cast'}</h3>
     ${statusBoard(S, d)}
     ${
       d.isHost
@@ -758,7 +896,10 @@ function tvPanel(S, d) {
   } else if (r.phase === 'cast') {
     info = `<h2>Pick your roles!</h2>${characterChips(round, r)}`;
   } else if (r.phase === 'record') {
-    info = `<h2>Recording</h2>${statusBoard(S, { ...d, isHost: false })}`;
+    const g = round.group;
+    info = g
+      ? `<h2>Line ${g.i + 1} of ${g.parts.length}</h2><p class="scene-title">${esc(partWho(r, round, g.parts[g.i]))}</p>${statusBoard(S, { ...d, isHost: false })}`
+      : `<h2>Recording</h2>${statusBoard(S, { ...d, isHost: false })}`;
   } else if (r.phase === 'premiere' && r.premiere) {
     info = `<h2>Premiere</h2><p class="scene-title">${esc(r.premiere.round.clip.title)}</p>${credits(r.premiere.round, r)}`;
   }
@@ -783,6 +924,7 @@ export const overlay = {
   countdown: (n) => `<div class="ov-count" data-n="${n}">${n}</div>`,
   onAir: () => '<div class="ov-onair">ON AIR</div>',
   tapToStart: () => `<button class="ov-tap" data-act="tap-start"><span>🔊</span>Tap to start the premiere</button>`,
+  tapToHear: () => `<button class="ov-tap" data-act="tap-start"><span>🔊</span>Tap to hear it</button>`,
   tapToPlay: () => `<button class="ov-tap" data-act="tap-play"><span>▶</span>Tap to play</button>`,
   error: (text) => `<div class="ov-msg err">${esc(text)}</div>`,
   titleCard: (round, room) => `

@@ -2,7 +2,7 @@ import { socket, call, syncClock, serverNow, toLocalTime, loadSession, saveSessi
 import { Stage, parseYouTube, parseVideoFileUrl } from './media.js';
 import { unlockAudio, audioRunning, loadTake, bufferFromSamples, SyncedMix } from './audio.js';
 import { MicTake, makeTake, splice, TAKE_RATE } from './recorder.js';
-import { mergeSegs, voiceActivity, scoreTake, nextCue, drawStrip, charColor, BUCKET } from './cues.js';
+import { mergeSegs, voiceActivity, scoreTake, nextCue, drawStrip, charColor, splitParts, BUCKET } from './cues.js';
 import { IDEAS, QUICK_SEARCHES } from './ideas.js';
 import * as V from './views.js';
 
@@ -67,6 +67,8 @@ const S = {
     punch: null, // redoing one part: { range: {start, end}, stageClip }
     punchBuf: null,
     live: null, // your voice level while recording, for the cue track
+    lines: null, // line by line: { parts, auto, i, got }
+    inLines: false, // stepping through lines (vs. reviewing the whole take)
     error: null,
     soloRound: null,
     goHandled: null,
@@ -162,7 +164,9 @@ async function act(type, data = {}) {
 // Decides what the video area should be doing for this device right now, and runs it.
 
 const dir = { key: 'idle', cleanup: null, tapResolve: null };
-const REC_ACTIVE = new Set(['arming', 'armed', 'countdown', 'recording', 'processing', 'review', 'listening', 'uploading']);
+const REC_ACTIVE = new Set(['arming', 'armed', 'countdown', 'recording', 'processing', 'review', 'listening', 'uploading', 'lines', 'hearing', 'replaying']);
+const LINE_LEAD = 2.5; // seconds of the scene that play before each line you record
+const RECORDING_MODES = ['lines', 'group', 'turns', 'together'];
 const recActive = () => REC_ACTIVE.has(S.rec.state);
 
 function stagePlan(d) {
@@ -182,6 +186,13 @@ function stagePlan(d) {
   }
   if (r.phase === 'premiere' && r.premiere && d.playsHere) {
     return { key: `premiere:${r.premiere.playId}:${S.ui.localPlay}`, run: (k) => runPremiere(k, r.premiere.round) };
+  }
+  if (r.phase === 'record' && round?.group && d.playsHere) {
+    const g = round.group;
+    return { key: `group:${round.id}:${g.i}:${g.step}:${g.playId}`, run: (k) => runGroup(k, round, d) };
+  }
+  if (d.isScreen && r.phase === 'record' && round && r.settings.recording === 'lines') {
+    return { key: 'tvlines', run: async () => overlay(V.overlay.msg("🎙️ Everyone's recording their lines on their phones…")) };
   }
   if (d.isScreen && r.phase === 'record' && round) {
     const together = r.settings.recording === 'together';
@@ -387,10 +398,10 @@ function restoreBase(msg) {
   rec.punch = null;
   rec.punchBuf = null;
   rec.live = null;
-  rec.state = 'review';
+  rec.state = rec.inLines ? 'lines' : 'review';
   overlay('');
   stage.pause();
-  act('recStatus', { status: 'review', roundId: rec.roundId });
+  act('recStatus', { status: rec.inLines ? 'recording' : 'review', roundId: rec.roundId });
   if (msg) toast(msg);
   render();
 }
@@ -435,7 +446,7 @@ function recArm(punch = null) {
   const round = r?.round;
   if (!round || r.phase !== 'record') return;
   const rec = S.rec;
-  if (punch && !rec.take) return;
+  if (punch && !punch.group && !rec.take) return;
   unlockAudio();
   wakeLock();
   recTeardown();
@@ -445,19 +456,34 @@ function recArm(punch = null) {
   S.ui.practice = 0;
   S.ui.sel = null;
   window.scrollTo({ top: 0, behavior: 'smooth' }); // keep the cue track in view under the video
-  const base = rec.take || rec.base || null; // what we go back to if this redo is cancelled
+  const base = punch?.group ? null : rec.take || rec.base || null; // what we go back to if this redo is cancelled
   Object.assign(rec, { state: 'arming', mic, error: null, roundId: round.id, take: null, base, punch, punchBuf: null, goHandled: null, backing: [], staleFixed: null, live: null });
   render();
   (async () => {
     try {
       await opening;
       if (rec.session !== session) return;
-      overlay(V.overlay.msg(punch ? 'Getting ready to redo that part…' : 'Loading the scene…'));
+      overlay(V.overlay.msg(punch?.line != null || punch?.group ? 'Getting ready…' : punch ? 'Getting ready to redo that part…' : 'Loading the scene…'));
       await stage.preroll(punch ? punch.stageClip : round.clip, { captions: S.prefs.subs });
       if (rec.session !== session) return;
-      rec.backing = await loadBacking(round);
+      rec.backing = punch?.group ? [] : await loadBacking(round);
       if (rec.session !== session) return;
       overlay('');
+      if (punch?.group) {
+        // Line by line as a group: tell the room you're ready; the take starts when everyone on this line is.
+        rec.state = 'armed';
+        overlay(V.overlay.hint('Get ready…'));
+        render();
+        const res = await act('recStatus', { status: 'ready', roundId: round.id });
+        if (rec.session !== session) return;
+        if (res.error) {
+          if (rec.state === 'armed') recCancel();
+          return;
+        }
+        punch.group.acked = true;
+        checkGo();
+        return;
+      }
       if (punch) {
         rec.punchBuf = punchBacking(base, round.clip, punch.range);
         startCountdown(Date.now() + 1500);
@@ -483,9 +509,18 @@ function recArm(punch = null) {
 function checkGo() {
   const rec = S.rec;
   if (rec.state !== 'armed') return;
-  const goAt = S.room?.round?.goAt;
-  if (!goAt || rec.goHandled === goAt) return;
-  rec.goHandled = goAt;
+  const round = S.room?.round;
+  let goAt = round?.goAt;
+  let id = goAt;
+  if (rec.punch?.group) {
+    const g = round?.group;
+    if (!g || g.step !== 'rec' || !g.takers.includes(S.session?.playerId)) return;
+    goAt = g.goAt;
+    id = g.recId;
+    rec.punch.group.recId = g.recId;
+  }
+  if (!goAt || rec.goHandled === id) return;
+  rec.goHandled = id;
   const at = toLocalTime(goAt);
   startCountdown(at - Date.now() > 800 ? at : Date.now() + 3000);
 }
@@ -534,7 +569,7 @@ function beginTake(session) {
   if (buffers.length) rec.mix = new SyncedMix(stage, full, buffers).start();
   rec.offEnd = stage.on('clipend', () => finishTake(session));
   stage.play();
-  if (!rec.punch) act('recStatus', { status: 'recording', roundId: rec.roundId });
+  if (!rec.punch || rec.punch.group) act('recStatus', { status: 'recording', roundId: rec.roundId });
   render();
   setTimeout(() => {
     if (rec.session === session && rec.state === 'recording' && rec.mic && rec.mic.pairs.length < 3) {
@@ -566,10 +601,23 @@ async function finishTake(session) {
     mic.close();
     if (rec.mic === mic) rec.mic = null;
     if (rec.session !== session) return;
+    if (punch?.group) {
+      await sendPiece(session, piece, punch);
+      return;
+    }
     const raw = punch ? splice(rec.base.raw, piece, Math.round((punch.range.start - full.start) * TAKE_RATE)) : piece;
     const take = makeTake(raw);
     take.buffer = bufferFromSamples(take.samples, take.rate);
     take.vad = voiceActivity(take.samples, take.rate);
+    if (punch?.line != null && rec.lines) {
+      // Line by line: keep it and play it straight back.
+      rec.lines.got[punch.line] = true;
+      Object.assign(rec, { take, base: null, punch: null, punchBuf: null, live: null, state: 'lines' });
+      overlay('');
+      render();
+      linePlay();
+      return;
+    }
     Object.assign(rec, { take, base: null, punch: null, punchBuf: null, live: null, state: 'review' });
     overlay('');
     stage.seek(full.start);
@@ -690,7 +738,7 @@ function syncRec() {
   if (rec.state !== 'idle' && (!inRecord || round.id !== rec.roundId)) {
     recTeardown();
     rec.session++;
-    Object.assign(rec, { state: 'idle', take: null, base: null, saved: null, fixing: false, punch: null, punchBuf: null, live: null, error: null, roundId: null });
+    Object.assign(rec, { state: 'idle', take: null, base: null, saved: null, fixing: false, punch: null, punchBuf: null, live: null, lines: null, inLines: false, error: null, roundId: null });
     S.ui.sel = null;
   }
   if (inRecord && round.status[pid] === 'skipped' && rec.state !== 'idle') {
@@ -698,12 +746,341 @@ function syncRec() {
     rec.session++;
     rec.state = 'idle';
   }
+  // Line by line as a group: the host moved to another line while you were getting ready.
+  if (inRecord && rec.punch?.group && ['arming', 'armed'].includes(rec.state)) {
+    const g = round.group;
+    const left = !g || g.i !== rec.punch.group.i || (rec.state === 'armed' && rec.punch.group.acked && round.status[pid] !== 'ready' && !(g.step === 'rec' && g.takers.includes(pid)));
+    if (left) {
+      recCancel();
+      return;
+    }
+  }
   // After a reload mid-recording the server may think we're still "ready"; set it straight.
   if (inRecord && ['idle', 'error'].includes(rec.state) && ['ready', 'recording', 'review'].includes(round.status[pid]) && rec.staleFixed !== round.id) {
     rec.staleFixed = round.id;
     act('recStatus', { status: 'waiting', roundId: round.id });
   }
   checkGo();
+}
+
+// ------------------------------------------------------------------ line by line (on your own phone)
+
+function blankTake(round) {
+  const t = makeTake(new Float32Array(Math.max(1, Math.round((round.clip.end - round.clip.start) * TAKE_RATE))));
+  t.buffer = bufferFromSamples(t.samples, t.rate);
+  t.vad = voiceActivity(t.samples, t.rate);
+  return t;
+}
+
+const lineClip = (full, p, before, after) => ({ ...full, start: Math.max(full.start, p.a - before), end: Math.min(full.end, p.b + after) });
+
+function linesStart() {
+  const r = S.room;
+  const round = r?.round;
+  if (!round || r.phase !== 'record') return;
+  unlockAudio();
+  wakeLock();
+  const rec = S.rec;
+  recTeardown();
+  rec.session++;
+  const { parts, auto } = splitParts(cueLanes(round, S.session.playerId).myLines, round.clip);
+  const take = rec.take && rec.roundId === round.id ? rec.take : blankTake(round);
+  Object.assign(rec, { state: 'lines', roundId: round.id, take, base: null, punch: null, error: null, lines: { parts, auto, i: 0, got: parts.map(() => false) }, inLines: true });
+  S.ui.practice = 0;
+  S.ui.sel = null;
+  act('recStatus', { status: 'recording', roundId: round.id });
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  showLine();
+}
+
+/** Show the first frame of the run-up to the current line. */
+function showLine() {
+  const rec = S.rec;
+  const round = S.room?.round;
+  if (!rec.lines || !round) return;
+  const p = rec.lines.parts[rec.lines.i];
+  stage.load(lineClip(round.clip, p, LINE_LEAD, 0.6), { muted: true, autoplay: false, bounded: true, captions: S.prefs.subs }).catch(() => {});
+}
+
+function lineStopPlayback() {
+  const rec = S.rec;
+  rec.offEnd?.();
+  rec.offEnd = null;
+  rec.mix?.stop();
+  rec.mix = null;
+  stage.pause();
+  overlay('');
+}
+
+/**
+ * Playing the original with sound: phones can refuse to start (or un-mute) a video on their own.
+ * Then a tap on the video itself does it, so say so. Returns a function that stops watching.
+ */
+function soundHint(alive) {
+  let armed = false;
+  const hint = () => {
+    if (!armed || !alive()) return;
+    const st = stage.state;
+    if (st === 'playing' && stage.isMuted()) stage.unmute();
+    overlay(st === 'playing' || st === 'buffering' || stage.endFired ? '' : V.overlay.hint('Tap ▶ on the video to hear the line'));
+  };
+  const off = stage.on('state', hint);
+  const timer = setTimeout(() => {
+    armed = true;
+    hint();
+  }, 1500);
+  return () => {
+    off();
+    clearTimeout(timer);
+  };
+}
+
+/** Hear the original line with sound, just before you record it. */
+async function lineHear() {
+  const rec = S.rec;
+  const round = S.room?.round;
+  if (rec.state !== 'lines' || !round) return;
+  unlockAudio();
+  const p = rec.lines.parts[rec.lines.i];
+  const session = rec.session;
+  rec.state = 'hearing';
+  render();
+  const offEnd = stage.on('clipend', () => {
+    if (rec.session === session && rec.state === 'hearing') {
+      lineStopPlayback();
+      rec.state = 'lines';
+      render();
+    }
+  });
+  const offHint = soundHint(() => rec.session === session && rec.state === 'hearing');
+  rec.offEnd = () => {
+    offEnd();
+    offHint();
+  };
+  try {
+    await stage.load({ ...round.clip, start: Math.max(round.clip.start, p.s - 1), end: Math.min(round.clip.end, p.e + 0.5) }, { muted: false, autoplay: true, bounded: true, interactive: true, captions: S.prefs.subs });
+  } catch (e) {
+    toast(e?.message || "Couldn't play the scene.");
+  }
+}
+
+/** Play your version of the current line (with a little run-up). */
+async function linePlay() {
+  const rec = S.rec;
+  const round = S.room?.round;
+  if (rec.state !== 'lines' || !round || !rec.take) return;
+  unlockAudio();
+  const p = rec.lines.parts[rec.lines.i];
+  const session = rec.session;
+  rec.state = 'replaying';
+  render();
+  const mix = new SyncedMix(stage, round.clip, [rec.take.buffer, ...rec.backing]).start();
+  rec.mix = mix;
+  const off = stage.on('clipend', () => {
+    if (rec.session === session && rec.state === 'replaying') {
+      lineStopPlayback();
+      rec.state = 'lines';
+      render();
+    }
+  });
+  rec.offEnd = off;
+  try {
+    await stage.load(lineClip(round.clip, p, 1.5, 0.6), { muted: true, autoplay: true, bounded: true, captions: false });
+  } catch (e) {
+    toast(e?.message || "Couldn't play the scene.");
+    lineStop();
+  }
+}
+
+function lineStop() {
+  const rec = S.rec;
+  if (!['hearing', 'replaying'].includes(rec.state)) return;
+  lineStopPlayback();
+  rec.state = 'lines';
+  render();
+}
+
+function lineRec() {
+  const rec = S.rec;
+  const round = S.room?.round;
+  if (!rec.lines || !round) return;
+  if (['hearing', 'replaying'].includes(rec.state)) lineStopPlayback();
+  rec.state = 'lines';
+  const L = rec.lines;
+  const p = L.parts[L.i];
+  recArm({ range: { start: p.a, end: p.b }, stageClip: lineClip(round.clip, p, LINE_LEAD, 0.3), line: L.i });
+}
+
+function lineGo(i) {
+  const rec = S.rec;
+  if (!rec.lines || !['lines', 'hearing', 'replaying'].includes(rec.state)) return;
+  if (rec.state !== 'lines') lineStopPlayback();
+  rec.state = 'lines';
+  rec.lines.i = Math.max(0, Math.min(rec.lines.parts.length - 1, i));
+  render();
+  showLine();
+}
+
+function lineNext() {
+  const rec = S.rec;
+  if (!rec.lines) return;
+  if (rec.lines.i >= rec.lines.parts.length - 1) lineFinish();
+  else lineGo(rec.lines.i + 1);
+}
+
+/** Done stepping through: review the whole take (score, listen back, keep). */
+function lineFinish() {
+  const rec = S.rec;
+  const round = S.room?.round;
+  if (!rec.lines || !round) return;
+  if (!rec.lines.got.some(Boolean) && rec.take?.silent) {
+    toast('Record at least one line first.');
+    return;
+  }
+  if (rec.state !== 'lines') lineStopPlayback();
+  rec.inLines = false;
+  rec.state = 'review';
+  act('recStatus', { status: 'review', roundId: rec.roundId });
+  render();
+  stage.load(round.clip, { muted: true, autoplay: false, bounded: true, captions: false }).catch(() => {});
+}
+
+function linesBack() {
+  const rec = S.rec;
+  if (!rec.lines || rec.state !== 'review') return;
+  rec.inLines = true;
+  rec.state = 'lines';
+  S.ui.sel = null;
+  act('recStatus', { status: 'recording', roundId: rec.roundId });
+  render();
+  showLine();
+}
+
+// ------------------------------------------------------------------ line by line, as a group
+
+const groupPart = () => {
+  const g = S.room?.round?.group;
+  return g ? g.parts[g.i] : null;
+};
+
+/** "I'm ready" for the current line: open the mic now (inside the tap) and wait for the go. */
+function groupArm() {
+  const round = S.room?.round;
+  const g = round?.group;
+  const p = groupPart();
+  if (!p || !p.pids.includes(S.session?.playerId) || g.step === 'rec') return;
+  // This phone is the main screen and was playing the line: tell the room it stopped.
+  if (derive().isMain && ['hear', 'replay'].includes(g.step)) socket.emit('gEnded', { roundId: round.id, playId: g.playId });
+  recArm({ range: { start: p.a, end: p.b }, stageClip: lineClip(round.clip, p, LINE_LEAD, 0.3), group: { i: g.i, recId: null } });
+}
+
+/** Send just your new line; the server patches it into your take. */
+async function sendPiece(session, piece, punch) {
+  const rec = S.rec;
+  const s = S.session;
+  const full = S.room.round.clip;
+  rec.state = 'uploading';
+  overlay(V.overlay.msg('Sending your line…'));
+  render();
+  const wav = makeTake(piece).wav;
+  let err = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(`/api/rooms/${s.code}/pieces`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'audio/wav',
+          'x-player-id': s.playerId,
+          'x-player-token': s.token,
+          'x-round-id': rec.roundId,
+          'x-rec-id': String(punch.group.recId),
+          'x-at': String(Math.max(0, punch.range.start - full.start)),
+        },
+        body: wav,
+      });
+      const j = await res.json().catch(() => ({}));
+      if (res.ok) {
+        err = null;
+        break;
+      }
+      err = j.error || 'Sending failed.';
+      if (res.status < 500) break;
+    } catch {
+      err = "Couldn't send your line. Check your connection.";
+    }
+    await sleep(600 * (attempt + 1));
+  }
+  if (rec.session !== session) return;
+  Object.assign(rec, { state: 'idle', punch: null, punchBuf: null, live: null });
+  overlay('');
+  if (err) {
+    toast(err);
+    act('recStatus', { status: 'waiting', roundId: rec.roundId });
+  }
+  render();
+}
+
+/** The main screen (or every phone) in group mode: show, hear, record along, or play back the current line. */
+async function runGroup(key, round, d) {
+  const g = round.group;
+  const p = g.parts[g.i];
+  const full = round.clip;
+  const label = `Line ${g.i + 1} of ${g.parts.length}: ${V.partWho(S.room, round, p)}`;
+  if (g.step === 'idle') {
+    await stage.load(lineClip(full, p, LINE_LEAD, 0.6), { muted: true, autoplay: false, bounded: true, captions: S.prefs.subs });
+    if (dir.key === key) overlay(V.overlay.hint(label));
+    return;
+  }
+  // The main screen tells the room when the line has finished playing.
+  const reportEnd = () => {
+    if (dir.key === key && d.isMain) socket.emit('gEnded', { roundId: round.id, playId: g.playId });
+  };
+  if (g.step === 'hear') {
+    overlay('');
+    const offHint = soundHint(() => dir.key === key);
+    const offEnd = stage.on('clipend', reportEnd);
+    dir.cleanup = () => {
+      offHint();
+      offEnd();
+    };
+    await stage.load({ ...full, start: Math.max(full.start, p.s - 1), end: Math.min(full.end, p.e + 0.5) }, { muted: false, autoplay: true, bounded: true, interactive: true, captions: S.prefs.subs });
+    return;
+  }
+  if (g.step === 'rec') {
+    const names = g.takers.map(playerName).join(' & ');
+    overlay(V.overlay.tvRecording(`${names} ${g.takers.length > 1 ? 'are' : 'is'} recording`));
+    const sc = lineClip(full, p, LINE_LEAD, 0.3);
+    await stage.preroll(sc, { captions: S.prefs.subs });
+    if (dir.key !== key) return;
+    const wait = toLocalTime(g.goAt) - Date.now();
+    if (wait > 0) await sleep(wait);
+    else stage.seek(sc.start + Math.min(-wait / 1000, sc.end - sc.start - 0.3));
+    if (dir.key !== key) return;
+    stage.play();
+    return;
+  }
+  if (g.step === 'replay') {
+    overlay(V.overlay.msg('Loading the takes…'));
+    const buffers = (await Promise.all(Object.values(round.takes).map((t) => loadTake(t.url).catch(() => null)))).filter(Boolean);
+    if (dir.key !== key) return;
+    if (!audioRunning()) {
+      overlay(V.overlay.tapToHear());
+      await new Promise((resolve) => {
+        dir.tapResolve = resolve;
+      });
+      if (dir.key !== key) return;
+    }
+    overlay('');
+    const mix = new SyncedMix(stage, full, buffers);
+    const offEnd = stage.on('clipend', reportEnd);
+    dir.cleanup = () => {
+      mix.stop();
+      offEnd();
+    };
+    mix.start();
+    await stage.load(lineClip(full, p, 1.5, 0.6), { muted: true, autoplay: true, bounded: true, captions: false });
+  }
 }
 
 // ------------------------------------------------------------------ cue track
@@ -784,7 +1161,7 @@ function cueInfo(d) {
   const { lanes, myLines } = cueLanes(round, d.pid);
   const take = S.rec.take;
   const score = take?.vad && S.rec.roundId === round.id ? scoreTake(myLines, take.vad.segs.map(([a, b]) => [a + round.clip.start, b + round.clip.start])) : null;
-  return { lanes, myLines, score, anyLines: lanes.some((l) => l.segs.length || l.soft.length) };
+  return { lanes, myLines, score, anyLines: lanes.some((l) => l.segs.length || l.soft.length), parts: splitParts(myLines, round.clip) };
 }
 
 let cueView = null; // last drawn time window, to turn taps into times
@@ -810,18 +1187,29 @@ function drawCues(cv) {
   } else if (['countdown', 'recording'].includes(rec.state)) {
     t = stage.time();
     mode = 'scroll';
-  } else if (rec.state === 'listening') {
+  } else if (['listening', 'hearing', 'replaying'].includes(rec.state)) {
+    t = stage.time();
+  } else if (cv.dataset.mode === 'group' && sameVideo(stage.clip, full) && ['playing', 'paused'].includes(stage.state)) {
     t = stage.time();
   }
   if (rec.state === 'recording' && rec.live) {
     voice = { levels: rec.live, start: full.start };
     voiceColor = '#ff6b5e';
-  } else if (rec.take?.vad && ['review', 'listening', 'done'].includes(rec.state)) {
+  } else if (rec.take?.vad && ['review', 'listening', 'done', 'lines', 'hearing', 'replaying'].includes(rec.state)) {
     voice = { levels: rec.take.vad.levels, start: full.start };
   }
   if (rec.state === 'review') {
     sel = S.ui.sel;
     missed = S.cue?.score?.missed.map((m) => [m.s, m.e]) || null;
+  }
+  if (rec.lines && rec.inLines && ['lines', 'hearing', 'replaying'].includes(rec.state)) {
+    const p = rec.lines.parts[rec.lines.i];
+    sel = { s: p.a, e: p.b };
+  }
+  if (rec.punch && ['countdown', 'recording'].includes(rec.state)) sel = { s: rec.punch.range.start, e: rec.punch.range.end };
+  if (cv.dataset.mode === 'group' && round.group) {
+    const p = round.group.parts[round.group.i];
+    sel = { s: p.a, e: p.b };
   }
   const sig = [lanes, t == null ? null : t.toFixed(3), mode, voice?.levels, sel?.s, sel?.e, missed?.join(), S.hold?.s, cv.clientWidth];
   if (cv === lastDraw.cv && sig.every((v, i) => v === lastDraw.sig[i])) return; // nothing moved
@@ -850,9 +1238,10 @@ function updateCueText() {
       const t = stage.time();
       if (rec.punch && rec.state !== 'idle') {
         const p = rec.punch.range;
-        if (rec.state === 'recording' && t < p.start) [btext, bcls] = [`Redo starts in ${Math.ceil(p.start - t)}…`, 'soon'];
-        else if (rec.state === 'recording' && t <= p.end) [btext, bcls] = ['🔴 Redo it now!', 'now'];
-        ntext = 'Only the highlighted part gets replaced.';
+        const line = rec.punch.line != null || !!rec.punch.group;
+        if (rec.state === 'recording' && t < p.start) [btext, bcls] = [line ? `Your line in ${Math.ceil(p.start - t)}…` : `Redo starts in ${Math.ceil(p.start - t)}…`, 'soon'];
+        else if (rec.state === 'recording' && t <= p.end) [btext, bcls] = [line ? '🎙️ YOUR LINE' : '🔴 Redo it now!', 'now'];
+        ntext = line ? (rec.state === 'recording' && t >= p.start && t <= p.end ? '🎙️ Talk now!' : '') : 'Only the highlighted part gets replaced.';
       } else {
         const c = nextCue(t, myLines);
         if (c?.state === 'now') [btext, bcls] = ['🎙️ YOUR LINE', 'now'];
@@ -1088,7 +1477,7 @@ const A = {
   },
   'set-playback': (v) => act('settings', { playback: v }),
   'set-recording': (v) => act('settings', { recording: v }),
-  'toggle-recording': () => act('settings', { recording: S.room.settings.recording === 'turns' ? 'together' : 'turns' }),
+  'toggle-recording': () => act('settings', { recording: RECORDING_MODES[(RECORDING_MODES.indexOf(S.room.settings.recording) + 1) % RECORDING_MODES.length] }),
 
   // picker
   'open-picker': () => {
@@ -1311,6 +1700,27 @@ const A = {
     act('recStatus', { status: 'waiting', roundId: rec.roundId }); // the server keeps the saved take
     render();
   },
+  'lines-start': () => linesStart(),
+  'line-hear': () => lineHear(),
+  'line-rec': () => lineRec(),
+  'line-play': () => linePlay(),
+  'line-stop': () => lineStop(),
+  'line-next': () => lineNext(),
+  'line-go': (i) => lineGo(Number(i)),
+  'line-finish': () => lineFinish(),
+  'lines-back': () => linesBack(),
+  'g-ready': () => groupArm(),
+  'g-hear': () => {
+    unlockAudio();
+    act('gHear');
+  },
+  'g-replay': () => {
+    unlockAudio();
+    act('gReplay');
+  },
+  'g-stop': () => act('gStop'),
+  'g-next': () => act('gNext'),
+  'g-go': (i) => act('gGo', { i: Number(i) }),
   'clear-marks': () => {
     if (confirm('Clear the lines you marked for this scene?')) act('clearMarks');
   },
