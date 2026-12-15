@@ -25,14 +25,15 @@ const rand = (bytes) => crypto.randomBytes(bytes).toString('hex');
 
 export function cleanName(name) {
   return String(name || '')
-    .replace(/[\u0000-\u001f\u007f<>]/g, '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[<>]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 16);
 }
 
 function cleanText(s, max) {
-  return String(s || '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return String(s || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
 function num(n) {
@@ -216,6 +217,11 @@ export class Room {
     player.connected = player.sockets.size > 0;
     if (!player.connected) {
       this.touch();
+      const r = this.round;
+      if (this.phase === 'record' && r && r.takes[player.id] && r.status[player.id] !== 'done') {
+        r.status[player.id] = 'done';
+        this.checkRecordDone();
+      }
       if (player.id === this.hostId) {
         clearTimeout(this.hostTimer);
         this.hostTimer = setTimeout(() => this.migrateHost(), HOST_GRACE_MS);
@@ -260,7 +266,10 @@ export class Room {
       const next = [...this.players.values()].sort((a, b) => (b.connected - a.connected) || (a.joinedAt - b.joinedAt))[0];
       this.hostId = next ? next.id : null;
     }
-    if (this.phase === 'record') this.checkRecordDone();
+    if (this.phase === 'record') {
+      this.maybeStartTogether();
+      this.checkRecordDone();
+    }
     this.changed();
   }
 
@@ -390,6 +399,7 @@ export class Room {
       case 'chooseClip': {
         const e = hostOnly();
         if (e) return e;
+        if (this.phase !== 'lobby') return 'Finish this scene first.';
         const clip = sanitizeClip(a.clip);
         if (!clip) return `That clip doesn't work. Keep it between ${LIMITS.minClip} and ${LIMITS.maxClip} seconds.`;
         const names = sanitizeCharacters(a.characters) || ['Character 1', 'Character 2'];
@@ -476,9 +486,11 @@ export class Room {
         if (a.roundId && a.roundId !== r.id) return null;
         if (!['waiting', 'ready', 'recording', 'review'].includes(a.status)) return 'Bad status.';
         if (r.status[playerId] === 'skipped') return 'The host skipped you for this scene.';
-        r.status[playerId] = a.status;
+        // Backing out of a redo keeps the take that was already saved.
+        r.status[playerId] = a.status === 'waiting' && r.takes[playerId] ? 'done' : a.status;
         if (a.status === 'recording') r.recAt[playerId] = Date.now();
         this.maybeStartTogether();
+        this.checkRecordDone();
         break;
       }
       case 'goNow': {
@@ -496,7 +508,8 @@ export class Room {
         this.maybeStartTogether();
         this.checkRecordDone();
         if (this.phase === 'record' && r.cast.every((pid) => r.status[pid] === 'skipped')) {
-          return 'Everyone is skipped. Unskip someone or pick a new scene.';
+          this.changed();
+          return 'Everyone is skipped. Tap Undo on someone, or start a new scene.';
         }
         break;
       }
@@ -553,6 +566,7 @@ export class Room {
         if (e) return e;
         const p = this.players.get(a.playerId);
         if (!p) return 'No such player.';
+        if (!p.connected) return `${p.name} isn't connected right now.`;
         this.hostId = p.id;
         this.picking = false;
         break;

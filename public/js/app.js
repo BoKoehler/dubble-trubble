@@ -19,7 +19,21 @@ const round1 = (t) => Math.round(t * 10) / 10;
 
 const params = new URLSearchParams(location.search);
 const joinParam = (params.get('join') || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
-const freshUi = () => ({ menu: false, qr: false, watchHere: false, backing: true, editChars: null, localPlay: 0 });
+const freshUi = () => ({ menu: false, qr: false, watchHere: false, backing: true, editChars: null, localPlay: 0, practice: 0 });
+
+function loadPref(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v === '1';
+  } catch {
+    return fallback;
+  }
+}
+function savePref(key, on) {
+  try {
+    localStorage.setItem(key, on ? '1' : '0');
+  } catch {}
+}
 
 const S = {
   conn: 'connecting',
@@ -35,7 +49,9 @@ const S = {
   },
   picker: null,
   ui: freshUi(),
-  rec: { state: 'idle', session: 0, roundId: null, take: null, error: null, solo: false, goHandled: null, mic: null, mix: null, backing: [], offEnd: null, staleFixed: null },
+  prefs: { subs: loadPref('dt.subs', true) }, // show the original subtitles while watching and recording
+  captions: 'off', // what the video is showing right now: off | checking | on | none
+  rec: { state: 'idle', session: 0, roundId: null, take: null, error: null, soloRound: null, goHandled: null, mic: null, mix: null, backing: [], offEnd: null, staleFixed: null },
   lastPhase: null,
 };
 if (joinParam && S.session && S.session.code !== joinParam) {
@@ -129,6 +145,9 @@ function stagePlan(d) {
   }
   if (recActive()) return { key: `rec:${S.rec.session}` };
   const round = r.round;
+  if (S.ui.practice && r.phase === 'record' && round && !d.isScreen) {
+    return { key: `practice:${round.id}:${S.ui.practice}`, run: (k) => runPractice(k, round) };
+  }
   if (r.phase === 'preview' && round && d.playsHere) {
     return { key: `preview:${round.id}:${round.previewNo}:${S.ui.watchHere}`, run: (k) => runPreview(k, round, d) };
   }
@@ -209,13 +228,13 @@ async function runPreview(key, round, d) {
   const offState = stage.on('state', hint);
   const offEnd = stage.on('clipend', async () => {
     if (d.pid && S.room?.round?.id === round.id && !S.room.round.watched.includes(d.pid)) act('watched');
-    await stage.load(round.clip, { muted: false, autoplay: false, bounded: true, interactive: true });
+    await stage.load(round.clip, { muted: false, autoplay: false, bounded: true, interactive: true, captions: S.prefs.subs });
   });
   dir.cleanup = () => {
     offState();
     offEnd();
   };
-  await stage.load(round.clip, { muted: false, autoplay: auto, bounded: true, interactive: true });
+  await stage.load(round.clip, { muted: false, autoplay: auto, bounded: true, interactive: true, captions: S.prefs.subs });
   if (dir.key !== key) return;
   if (auto) await sleep(2500);
   hint();
@@ -269,13 +288,28 @@ async function runTvRec(key, round, at, together) {
   }
   const label = together ? 'Everyone is recording!' : `${playerName(round.turn)} is recording`;
   overlay(V.overlay.tvRecording(label));
-  await stage.preroll(round.clip);
+  await stage.preroll(round.clip, { captions: S.prefs.subs });
   if (dir.key !== key) return;
   const wait = toLocalTime(at) - Date.now();
   if (wait > 0) await sleep(wait);
   else stage.seek(round.clip.start + Math.min(-wait / 1000, round.clip.end - round.clip.start - 0.5));
   if (dir.key !== key) return;
   stage.play();
+}
+
+// Watch the scene muted, with the original subtitles, to learn when your lines come.
+async function runPractice(key, round) {
+  const offEnd = stage.on('clipend', () => {
+    if (dir.key !== key) return;
+    S.ui.practice = 0;
+    render();
+  });
+  dir.cleanup = offEnd;
+  await stage.load(round.clip, { muted: true, autoplay: true, bounded: true, interactive: true, captions: S.prefs.subs });
+  if (dir.key !== key) return;
+  setTimeout(() => {
+    if (dir.key === key && stage.state !== 'playing' && !stage.endFired) overlay(V.overlay.tapToPlay());
+  }, 4000);
 }
 
 async function runPoster() {
@@ -324,19 +358,20 @@ function recArm() {
   const mic = new MicTake();
   const opening = mic.open();
   const session = ++rec.session;
-  Object.assign(rec, { state: 'arming', mic, error: null, roundId: round.id, take: null, goHandled: null, backing: [] });
+  S.ui.practice = 0;
+  Object.assign(rec, { state: 'arming', mic, error: null, roundId: round.id, take: null, goHandled: null, backing: [], staleFixed: null });
   render();
   (async () => {
     try {
       await opening;
       if (rec.session !== session) return;
       overlay(V.overlay.msg('Loading the scene…'));
-      await stage.preroll(round.clip);
+      await stage.preroll(round.clip, { captions: S.prefs.subs });
       if (rec.session !== session) return;
       rec.backing = await loadBacking(round);
       if (rec.session !== session) return;
       overlay('');
-      const together = S.room.settings.recording === 'together' && !rec.solo;
+      const together = S.room.settings.recording === 'together' && rec.soloRound !== round.id;
       const goAt = S.room.round?.goAt;
       act('recStatus', { status: 'ready', roundId: round.id });
       if (together && (!goAt || toLocalTime(goAt) > Date.now() + 800)) {
@@ -406,6 +441,10 @@ function beginTake(session) {
       recFail("The video didn't start playing. Try again.");
     }
   }, 9000);
+  // If the video gets stuck for good (lost connection, phone call), don't stay "recording" forever.
+  setTimeout(() => {
+    if (rec.session === session && rec.state === 'recording') recFail('The video got stuck, so that take didn\'t finish. Try again.');
+  }, (clip.end - clip.start + 25) * 1000);
 }
 
 async function finishTake(session, clip) {
@@ -419,10 +458,11 @@ async function finishTake(session, clip) {
   stageEl.classList.remove('rec');
   overlay(V.overlay.msg('Cutting your take…'));
   render();
+  const mic = rec.mic;
   try {
-    const take = await rec.mic.finish(clip);
-    rec.mic.close();
-    rec.mic = null;
+    const take = await mic.finish(clip);
+    mic.close();
+    if (rec.mic === mic) rec.mic = null;
     if (rec.session !== session) return;
     take.buffer = bufferFromSamples(take.samples, take.rate);
     rec.take = take;
@@ -457,7 +497,12 @@ async function recListen() {
     }
   });
   rec.offEnd = off;
-  await stage.load(clip, { muted: true, autoplay: true, bounded: true });
+  try {
+    await stage.load(clip, { muted: true, autoplay: true, bounded: true });
+  } catch (e) {
+    toast(e?.message || "Couldn't play the scene.");
+    recStopListen();
+  }
 }
 
 function recStopListen() {
@@ -509,7 +554,6 @@ async function recKeep() {
   }
   rec.state = 'done';
   rec.take = null;
-  rec.solo = false;
   render();
 }
 
@@ -533,7 +577,7 @@ function syncRec() {
   if (rec.state !== 'idle' && (!inRecord || round.id !== rec.roundId)) {
     recTeardown();
     rec.session++;
-    Object.assign(rec, { state: 'idle', take: null, error: null, solo: false, roundId: null });
+    Object.assign(rec, { state: 'idle', take: null, error: null, roundId: null });
   }
   if (inRecord && round.status[pid] === 'skipped' && rec.state !== 'idle') {
     recTeardown();
@@ -918,12 +962,34 @@ const A = {
   'rec-listen': () => recListen(),
   'rec-stop-listen': () => recStopListen(),
   'rec-redo': () => {
-    S.rec.solo = true;
+    // A redo is always recorded on your own, even in all-at-once mode.
+    S.rec.soloRound = S.room?.round?.id || null;
     recArm();
   },
   'rec-keep': () => recKeep(),
   'toggle-backing': (_arg, el) => {
     S.ui.backing = !!el.checked;
+  },
+  'toggle-subs': (_arg, el) => {
+    S.prefs.subs = !!el.checked;
+    savePref('dt.subs', S.prefs.subs);
+    if (S.ui.practice) S.ui.practice++; // restart the practice run with the new setting
+    render();
+  },
+  practice: () => {
+    unlockAudio();
+    S.ui.practice = (S.ui.practice || 0) + 1;
+    render();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+  'stop-practice': () => {
+    S.ui.practice = 0;
+    render();
+  },
+  'scrap-scene': () => {
+    const r = S.room;
+    const msg = r.phase === 'record' ? 'Scrap this scene and its takes, and pick a different one?' : 'Pick a different scene?';
+    if (confirm(msg)) act('nextScene');
   },
   skip: (pid) => act('skip', { playerId: pid }),
   unskip: (pid) => act('unskip', { playerId: pid }),
@@ -1007,6 +1073,11 @@ document.addEventListener('visibilitychange', () => {
   if (socket.disconnected) socket.connect();
 });
 
+stage.on('captions', (status) => {
+  S.captions = status;
+  render();
+});
+
 stage.on('error', (msg) => {
   if (!dir.key.startsWith('pick:')) toast(msg);
 });
@@ -1052,6 +1123,7 @@ socket.on('state', (room) => {
     S.ui.watchHere = false;
     S.ui.editChars = null;
     S.ui.menu = false;
+    S.ui.practice = 0;
     if (room.phase !== 'lobby') S.picker = null;
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }

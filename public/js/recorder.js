@@ -9,6 +9,42 @@ function median(a) {
   return s[Math.floor(s.length / 2)];
 }
 
+/**
+ * How far the audio clock was ahead of the video at any moment of the take.
+ * Normally that's one constant (the median of every sample, which shrugs off jitter).
+ * If the video stalled mid-take (buffering), the gap jumps. Then the take is split where
+ * the video stopped, each part uses its own gap, and whatever was recorded while the
+ * picture was frozen is written over by what came after, so nothing else moves.
+ */
+function alignment(pairs) {
+  const all = median(pairs.map((p) => p.off));
+  const seg = [];
+  for (let i = 0, k = 0; i < pairs.length; i++) {
+    if (i && pairs[i].a - pairs[i - 1].a > 0.25) k++; // no marks for a while: the video wasn't playing
+    seg.push(k);
+  }
+  const W = 45; // samples either side, ~1.5 s of frames
+  const local = pairs.map((_, i) => {
+    let lo = i;
+    let hi = i;
+    while (lo > 0 && i - lo < W && seg[lo - 1] === seg[i]) lo--;
+    while (hi < pairs.length - 1 && hi - i < W && seg[hi + 1] === seg[i]) hi++;
+    return median(pairs.slice(lo, hi + 1).map((p) => p.off));
+  });
+  if (local.every((o) => Math.abs(o - all) < 0.08)) return () => all;
+  return (t) => {
+    if (t <= pairs[0].a) return local[0];
+    let lo = 0;
+    let hi = pairs.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (pairs[mid].a <= t) lo = mid;
+      else hi = mid - 1;
+    }
+    return local[lo]; // the last moment the video was known to be at, before this sound
+  };
+}
+
 export class MicTake {
   constructor() {
     this.chunks = [];
@@ -124,21 +160,25 @@ export class MicTake {
 
   /** Call often while the video plays: records how the audio clock relates to video time. */
   mark(videoTime) {
-    if (this.collecting && this.ctx) this.pairs.push(this.ctx.currentTime - videoTime);
+    if (this.collecting && this.ctx) {
+      const a = this.ctx.currentTime;
+      this.pairs.push({ a, off: a - videoTime });
+    }
   }
 
   /** Stop collecting and cut out exactly clip.start..clip.end (in video time). */
   async finish(clip) {
+    // The last few milliseconds of sound are still on their way from the audio thread.
+    await new Promise((r) => setTimeout(r, 120));
     this.collecting = false;
     if (!this.chunks.length) throw new Error("Your mic didn't send any sound. Check it's allowed for this site, then try again.");
     if (this.pairs.length < 3) throw new Error('The recording lost track of the video. Give it another go.');
     const sr = this.rate;
-    const offset = median(this.pairs);
-    const startFrame = Math.round((clip.start + offset) * sr);
+    const offsetAt = alignment(this.pairs);
     const len = Math.max(1, Math.round((clip.end - clip.start) * sr));
     const out = new Float32Array(len);
     for (const { frame, data } of this.chunks) {
-      const at = frame - startFrame;
+      const at = frame - Math.round((clip.start + offsetAt(frame / sr)) * sr);
       if (at >= len || at + data.length <= 0) continue;
       const from = Math.max(0, -at);
       const to = Math.min(data.length, len - at);

@@ -35,6 +35,7 @@ body {
   font: 400 17px/1.45 var(--body);
   -webkit-tap-highlight-color: transparent;
   overscroll-behavior-y: none;
+  overflow-wrap: anywhere; /* a long name or title wraps instead of widening the page */
 }
 button, input { font: inherit; color: inherit; }
 img { display: block; max-width: 100%; }
@@ -79,6 +80,8 @@ small { font-size: .82em; }
 .stage[data-kind='none'] #file-video { display: none; }
 .stage[data-kind='file'] #yt-host,
 .stage[data-kind='none'] #yt-host { visibility: hidden; }
+.stage[data-yt='guide'] .yt-clean,
+.stage[data-yt='clean'] .yt-guide { visibility: hidden; }
 #stage-shield { z-index: 2; }
 .stage.interactive #stage-shield { display: none; }
 #stage-overlay {
@@ -298,6 +301,9 @@ input:focus { border-color: var(--gold); }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
 .sheet-head h2 { font-size: 22px; flex: 1; }
 .ideas, .results, .reel, .char-edit, .roles, .board, .credits { list-style: none; margin: 0; padding: 0; }
+/* Grid rows must be allowed to shrink, or one long title pushes the page wider than the phone. */
+.ideas > li, .results > li, .reel > li, .char-edit > li, .roles > li, .board > li, .credits > li, .players > li, .opts > * { min-width: 0; }
+.pname { min-width: 0; overflow-wrap: anywhere; }
 .ideas { display: grid; gap: 8px; }
 .idea {
   width: 100%; display: flex; gap: 12px; align-items: center; text-align: left; cursor: pointer;
@@ -433,3 +439,17 @@ body.tv .floater { font-size: 72px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
 }
+
+/* ------------------------------------------------------------ subtitles guide + practice */
+.btn.link { background: none; border: 0; box-shadow: none; padding: 6px 0; justify-self: center; }
+.btn.link:active:not(:disabled) { transform: none; box-shadow: none; }
+.practice { display: grid; gap: 6px; justify-items: center; margin-top: 4px; }
+.on-deck .practice { margin-top: 12px; }
+.on-deck .toggle { font-size: 14px; justify-content: center; }
+.cc-note { font-size: 14px; color: var(--muted); margin: 0; text-align: center; }
+.cc-badge {
+  display: inline-block; justify-self: start; margin-top: 3px;
+  font: 800 11px/1 var(--body); letter-spacing: .04em; color: var(--ink);
+  background: var(--paper); border-radius: 4px; padding: 3px 5px 2px;
+}
+.hint .cc-badge { margin: 0 2px 0 0; vertical-align: 1px; }

@@ -77,6 +77,7 @@ export async function searchYouTube(rawQuery) {
         channel: decodeEntities(i.snippet?.channelTitle),
         thumb: i.snippet?.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${i.id.videoId}/mqdefault.jpg`,
         duration,
+        cc: d.contentDetails?.caption === 'true', // has subtitles someone added (not just auto ones)
       };
     })
     .filter(Boolean);

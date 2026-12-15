@@ -26,6 +26,13 @@ const io = new Server(server, {
 });
 const rooms = new RoomManager(io, { dataDir: DATA_DIR });
 
+// Behind Render's proxy every connection comes from the proxy, so use the original
+// client address it passes along (first entry of X-Forwarded-For) for rate limits.
+function clientIp(headers, fallback) {
+  const xff = String(headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || fallback || 'unknown';
+}
+
 const reply = (ack, data) => {
   if (typeof ack === 'function') ack(data);
 };
@@ -52,7 +59,7 @@ app.get('/api/config', (_req, res) => {
 
 app.get('/api/search', async (req, res) => {
   if (!searchEnabled()) return res.status(503).json({ error: 'Search is not set up on this server yet.' });
-  if (limited(`search:${req.ip}`, 30, 60 * 1000)) return res.status(429).json({ error: 'Slow down a bit.' });
+  if (limited(`search:${clientIp(req.headers, req.ip)}`, 30, 60 * 1000)) return res.status(429).json({ error: 'Slow down a bit.' });
   try {
     const results = await searchYouTube(req.query.q);
     res.json({ results });
@@ -174,7 +181,7 @@ function bindPlayer(socket, room, player) {
 
 io.on('connection', (socket) => {
   socket.data = {};
-  const ip = socket.handshake.address;
+  const ip = clientIp(socket.handshake.headers, socket.handshake.address);
 
   socket.on('time', (_payload, ack) => reply(ack, Date.now()));
 

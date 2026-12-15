@@ -37,14 +37,53 @@ const YT_ERRORS = {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Two YouTube players: 'guide' shows the original subtitles (so you can see when people talk
+// while the sound is off), 'clean' never shows them (premiere, listen-back, picking).
+const GUIDE = 'guide';
+const CLEAN = 'clean';
+
+function captionModule(p) {
+  try {
+    const mods = p.getOptions() || [];
+    if (mods.includes('captions')) return 'captions';
+    if (mods.includes('cc')) return 'cc';
+  } catch {}
+  return null;
+}
+
+function pickTrack(tracks) {
+  const want = (navigator.language || 'en').slice(0, 2).toLowerCase();
+  const lang = (t) => String(t.languageCode || '').toLowerCase();
+  const human = tracks.filter((t) => t.kind !== 'asr');
+  return (
+    human.find((t) => lang(t).startsWith(want)) ||
+    tracks.find((t) => lang(t).startsWith(want)) ||
+    human.find((t) => lang(t).startsWith('en')) ||
+    tracks.find((t) => lang(t).startsWith('en')) ||
+    human[0] ||
+    tracks[0]
+  );
+}
+
 export class Stage {
   constructor(root) {
     this.root = root;
     this.ytHost = root.querySelector('#yt-host');
     this.video = root.querySelector('#file-video');
     this.shield = root.querySelector('#stage-shield');
-    this.yt = null;
-    this.ytPromise = null;
+    this.slots = {};
+    for (const name of [GUIDE, CLEAN]) {
+      const el = document.createElement('div');
+      el.className = `yt-slot yt-${name}`;
+      this.ytHost.appendChild(el);
+      this.slots[name] = { name, el, player: null, promise: null };
+    }
+    this.yt = null; // the YouTube player in use right now
+    this.wantCaptions = false;
+    this.captions = 'off'; // 'off' | 'checking' | 'on' | 'none'
+    this.captionTimer = null;
+    this.captionAsks = 0;
+    this.wantMuted = true;
     this.kind = null;
     this.clip = null;
     this.bounded = true;
@@ -79,6 +118,11 @@ export class Stage {
 
   setState(s) {
     if (s === this.state) return;
+    if (s === 'playing' && this.kind === 'youtube' && this.yt) {
+      // Restart the smoothing from now, or a stall would make the clock jump ahead on resume.
+      this.lastRaw = this.rawYouTubeTime();
+      this.lastRawAt = performance.now();
+    }
     this.state = s;
     this.root.dataset.state = s;
     this.emit('state', s);
@@ -117,53 +161,121 @@ export class Stage {
 
   // ----- YouTube -----
 
-  ensureYouTube(videoId) {
-    if (this.ytPromise) return this.ytPromise;
-    this.ytPromise = loadYouTubeApi().then(
+  ensureYouTube(which, videoId) {
+    const slot = this.slots[which];
+    if (slot.promise) return slot.promise;
+    slot.promise = loadYouTubeApi().then(
       (YT) =>
         new Promise((resolve, reject) => {
           const el = document.createElement('div');
-          this.ytHost.appendChild(el);
+          slot.el.appendChild(el);
           const timer = setTimeout(() => reject(new Error('The YouTube player did not start.')), 20000);
+          const playerVars = {
+            playsinline: 1,
+            rel: 0,
+            iv_load_policy: 3,
+            fs: 0,
+            controls: 1,
+            disablekb: 1,
+            autoplay: 0,
+            origin: location.origin,
+          };
+          if (which === GUIDE) {
+            playerVars.cc_load_policy = 1; // subtitles on by default, even if the viewer turned them off
+            playerVars.cc_lang_pref = (navigator.language || 'en').slice(0, 2);
+          }
           const player = new YT.Player(el, {
             width: '100%',
             height: '100%',
             videoId,
-            playerVars: {
-              playsinline: 1,
-              rel: 0,
-              modestbranding: 1,
-              iv_load_policy: 3,
-              fs: 0,
-              controls: 1,
-              disablekb: 1,
-              autoplay: 0,
-              origin: location.origin,
-            },
+            playerVars,
             events: {
               onReady: () => {
                 clearTimeout(timer);
-                this.yt = player;
+                slot.player = player;
                 resolve(player);
               },
               onStateChange: (e) => {
-                if (this.kind !== 'youtube') return;
+                if (this.kind !== 'youtube' || this.yt !== player) return;
                 const s = YT_STATES[e.data] || 'unstarted';
+                if ((s === 'playing' || s === 'buffering') && this.wantMuted) {
+                  try {
+                    if (!player.isMuted()) player.mute();
+                  } catch {}
+                }
                 this.setState(s);
+                if (s === 'playing') this.applyCaptions();
                 if (s === 'ended' && this.bounded) this.clipEnd();
               },
+              onApiChange: () => {
+                if (this.kind === 'youtube' && this.yt === player) this.applyCaptions();
+              },
               onError: (e) => {
-                if (this.kind === 'youtube') this.emit('error', YT_ERRORS[e.data] || "That video can't play here.");
+                if (this.kind === 'youtube' && this.yt === player) this.emit('error', YT_ERRORS[e.data] || "That video can't play here.");
               },
             },
           });
         }),
     );
-    this.ytPromise.catch(() => {
-      this.ytPromise = null;
-      this.ytHost.innerHTML = '';
+    slot.promise.catch(() => {
+      slot.promise = null;
+      slot.player = null;
+      slot.el.innerHTML = '';
     });
-    return this.ytPromise;
+    return slot.promise;
+  }
+
+  /**
+   * Guide player: make sure a subtitle track is showing and report whether the clip has any.
+   * Clean player: make sure subtitles are off (YouTube can remember "subtitles on" between players).
+   * These caption calls are part of YouTube's player but only loosely documented, so every
+   * call is guarded and the worst case is simply "no subtitles".
+   */
+  applyCaptions() {
+    const p = this.yt;
+    if (!p || this.kind !== 'youtube') return;
+    const mod = captionModule(p);
+    if (!this.wantCaptions) {
+      if (!mod) return;
+      let showing = false;
+      try {
+        const cur = p.getOption(mod, 'track');
+        showing = !!(cur && cur.languageCode);
+      } catch {}
+      if (!showing) return;
+      try {
+        p.setOption(mod, 'track', {});
+      } catch {}
+      try {
+        p.unloadModule(mod);
+      } catch {}
+      return;
+    }
+    if (!mod) {
+      // Ask for the subtitles module a few times per clip at most (a clip may simply have none).
+      if (this.captionAsks++ < 3) {
+        try {
+          p.loadModule('captions');
+        } catch {}
+      }
+      return;
+    }
+    let tracks = [];
+    try {
+      tracks = p.getOption(mod, 'tracklist') || [];
+    } catch {}
+    if (!tracks.length) return;
+    try {
+      const cur = p.getOption(mod, 'track');
+      if (!cur || !cur.languageCode) p.setOption(mod, 'track', pickTrack(tracks));
+    } catch {}
+    this.setCaptions('on');
+  }
+
+  setCaptions(status) {
+    if (status === this.captions) return;
+    this.captions = status;
+    this.emit('captions', status);
   }
 
   rawYouTubeTime() {
@@ -181,22 +293,48 @@ export class Stage {
    * muted: start muted. autoplay: start playing right away (only reliable when muted on phones).
    * bounded: stop at clip.end. interactive: let the user tap the player's own controls.
    */
-  async load(clip, { muted = true, autoplay = false, bounded = true, interactive = false } = {}) {
+  async load(clip, { muted = true, autoplay = false, bounded = true, interactive = false, captions = false } = {}) {
     const id = ++this.loadId;
     this.clip = clip;
     this.bounded = bounded;
     this.endFired = false;
+    this.wantMuted = muted;
     this.setInteractive(interactive);
     this.lastRaw = clip.start || 0;
     this.lastRawAt = performance.now();
+    clearTimeout(this.captionTimer);
+    this.captionAsks = 0;
 
     if (clip.source === 'youtube') {
+      const which = captions ? GUIDE : CLEAN;
       this.show('youtube');
+      this.root.dataset.yt = which;
       this.video.pause();
-      const p = await this.ensureYouTube(clip.videoId);
+      this.wantCaptions = captions;
+      this.setCaptions(captions ? 'checking' : 'off');
+      const p = await this.ensureYouTube(which, clip.videoId);
       if (id !== this.loadId) return false;
+      if (this.yt && this.yt !== p) {
+        try {
+          this.yt.pauseVideo();
+        } catch {}
+      }
+      this.yt = p;
       if (muted) p.mute();
       else p.unMute();
+      if (captions) {
+        // Give the player a few seconds of playback to find a subtitle track.
+        let played = 0;
+        const check = () => {
+          if (id !== this.loadId || this.captions !== 'checking') return;
+          if (this.state === 'playing') played++;
+          this.applyCaptions();
+          if (this.captions !== 'checking') return;
+          if (played >= 8) this.setCaptions('none');
+          else this.captionTimer = setTimeout(check, 500);
+        };
+        this.captionTimer = setTimeout(check, 500);
+      }
       const args = { videoId: clip.videoId, startSeconds: clip.start || 0 };
       if (bounded && clip.end) args.endSeconds = clip.end;
       this.setState('loading');
@@ -204,6 +342,7 @@ export class Stage {
       else p.cueVideoById(args);
     } else {
       this.show('file');
+      this.setCaptions(captions ? 'none' : 'off');
       if (this.yt) {
         try {
           this.yt.pauseVideo();
@@ -250,8 +389,8 @@ export class Stage {
   }
 
   /** Get a clip buffered and parked on its first frame, muted, ready to start instantly. */
-  async preroll(clip) {
-    await this.load(clip, { muted: true, autoplay: true, bounded: true, interactive: false });
+  async preroll(clip, { captions = false } = {}) {
+    await this.load(clip, { muted: true, autoplay: true, bounded: true, interactive: false, captions });
     await this.waitFor((s) => s === 'playing', 15000);
     this.pause();
     this.seek(clip.start);
@@ -307,11 +446,13 @@ export class Stage {
   }
 
   mute() {
+    this.wantMuted = true;
     if (this.kind === 'youtube' && this.yt) this.yt.mute();
     else this.video.muted = true;
   }
 
   unmute() {
+    this.wantMuted = false;
     if (this.kind === 'youtube' && this.yt) this.yt.unMute();
     else this.video.muted = false;
   }
@@ -355,6 +496,7 @@ export class Stage {
   stop() {
     this.loadId++;
     this.pause();
+    clearTimeout(this.captionTimer);
     this.clip = null;
     this.root.dataset.kind = 'none'; // hide the last frame until something new loads
     this.setState('idle');

@@ -273,6 +273,7 @@ function picker(S) {
           <button class="btn primary" type="submit">Search</button>
         </form>
         ${p.idea ? `<p class="hint">Characters ready: ${p.idea.characters.map(esc).join(', ')}</p>` : ''}
+        <p class="hint"><span class="cc-badge">CC</span> means the clip has subtitles, which show while you record so you know when to talk.</p>
         <div class="chips scroll">${QUICK_SEARCHES.map((q, i) => `<button class="chip btnish" data-act="quick" data-arg="${i}">${esc(q.label)}</button>`).join('')}</div>
         ${p.loading ? '<div class="loading">Searching…</div>' : ''}
         ${p.error ? `<div class="error">${esc(p.error)}</div>` : ''}
@@ -281,7 +282,7 @@ function picker(S) {
             .map(
               (v, i) => `<li><button class="result" data-act="pick-result" data-arg="${i}">
                 <span class="thumb"><img src="${esc(v.thumb)}" alt="" loading="lazy"><i>${fmt(v.duration)}</i></span>
-                <span class="meta"><b>${esc(v.title)}</b><small>${esc(v.channel)}</small></span></button></li>`,
+                <span class="meta"><b>${esc(v.title)}</b><small>${esc(v.channel)}</small>${v.cc ? '<span class="cc-badge" title="Has subtitles">CC</span>' : ''}</span></button></li>`,
             )
             .join('')}
         </ul>
@@ -354,7 +355,8 @@ function draftEditor(S) {
 function preview(S, d) {
   const r = S.room;
   const round = r.round;
-  const watched = round.watched.length;
+  const others = r.players.filter((p) => p.id !== r.hostId);
+  const watched = others.filter((p) => round.watched.includes(p.id)).length;
   const iWatched = round.watched.includes(d.pid);
   return `
     <div class="phase-head"><span class="step">1 / 4</span><h2>Watch the scene</h2></div>
@@ -372,7 +374,8 @@ function preview(S, d) {
         d.isHost
           ? `${r.settings.playback === 'screen' ? btn('🔁 Replay on main screen', 'replay-preview', { cls: 'ghost' }) : ''}
              ${btn('Next: pick roles →', 'to-cast', { cls: 'primary big' })}
-             <p class="hint center">${watched}/${r.players.length} said they're ready</p>`
+             ${others.length ? `<p class="hint center">${watched}/${others.length} said they've got it</p>` : ''}
+             ${btn('🔄 Pick a different scene', 'scrap-scene', { cls: 'link quiet' })}`
           : iWatched
             ? `<div class="waiting">✓ Got it. Waiting for <b>${esc(nameOf(r, r.hostId))}</b>…</div>`
             : btn('✓ Got it', 'watched', { cls: 'primary big' })
@@ -416,7 +419,8 @@ function cast(S, d) {
         d.isHost
           ? `<div class="row">${btn('🎲 Random', 'shuffle', { cls: 'ghost grow' })}${btn('✏️ Edit', 'edit-chars', { cls: 'ghost grow' })}${btn('↩ Rewatch', 'back-preview', { cls: 'ghost grow' })}</div>
              <div class="mode-line">Recording: <button class="link" data-act="toggle-recording">${r.settings.recording === 'turns' ? '🎙️ Take turns' : '👯 All at once'} (change)</button></div>
-             ${btn('🎙️ Start recording', 'start-rec', { cls: 'primary big' })}`
+             ${btn('🎙️ Start recording', 'start-rec', { cls: 'primary big' })}
+             ${btn('🔄 Pick a different scene', 'scrap-scene', { cls: 'link quiet' })}`
           : `<div class="waiting">Waiting for <b>${esc(nameOf(r, r.hostId))}</b> to start recording…</div>`
       }
     </div>`;
@@ -449,6 +453,26 @@ function statusBoard(S, d) {
     </ul>`;
 }
 
+function subsToggle(S, round) {
+  if (round.clip.source !== 'youtube') return '';
+  return `<label class="toggle"><input type="checkbox" data-act="toggle-subs" ${S.prefs.subs ? 'checked' : ''}><span>Show the original subtitles on the video <small>(see when people talk, without the sound)</small></span></label>`;
+}
+
+function captionNote(S, round) {
+  if (round.clip.source !== 'youtube' || !S.prefs.subs) return '';
+  if (S.captions === 'on') return '<p class="cc-note">💬 Subtitles show when each line is said.</p>';
+  if (S.captions === 'none') return "<p class=\"cc-note\">This clip doesn't have subtitles. Watch their mouths! 👄</p>";
+  return '';
+}
+
+function practice(S, round) {
+  if (S.ui.practice) {
+    return `<div class="practice">${btn('■ Stop practice', 'stop-practice', { cls: 'ghost small' })}${captionNote(S, round)}</div>`;
+  }
+  const what = round.clip.source === 'youtube' && S.prefs.subs ? 'muted, with subtitles' : 'with no sound';
+  return `<div class="practice">${btn(`👀 Practice: watch it ${what}`, 'practice', { cls: 'ghost small' })}</div>`;
+}
+
 function meter() {
   return '<div class="meter" aria-hidden="true"><i id="rec-level"></i></div>';
 }
@@ -470,7 +494,8 @@ function recControls(S, d) {
 
   switch (rec.state) {
     case 'arming':
-      return `<div class="rec-card"><b>Starting your mic…</b><p class="hint">If your phone asks, tap <b>Allow</b>.</p></div>`;
+      return `<div class="rec-card"><b>Starting your mic…</b><p class="hint">If your phone asks, tap <b>Allow</b>.</p>
+        ${btn('Cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     case 'armed': {
       const live = round.cast.filter((pid) => playerById(r, pid)?.connected && !['done', 'skipped'].includes(round.status[pid]));
       const ready = live.filter((pid) => round.status[pid] === 'ready').length;
@@ -481,7 +506,7 @@ function recControls(S, d) {
       return `<div class="rec-card"><b>Get ready…</b><p>You're <b>${esc(roles)}</b>.</p>${meter()}</div>`;
     case 'recording':
       return `<div class="rec-card live"><b>🔴 Recording. You're ${esc(roles)}</b>
-        <div class="progress"><i id="rec-progress"></i></div>${meter()}
+        <div class="progress"><i id="rec-progress"></i></div>${meter()}${captionNote(S, round)}
         ${btn('Stop & cancel', 'rec-cancel', { cls: 'ghost small' })}</div>`;
     case 'processing':
       return `<div class="rec-card"><b>Cutting your take…</b></div>`;
@@ -513,20 +538,31 @@ function recControls(S, d) {
       const st = round.status[turn];
       return `<div class="on-deck">
         ${st === 'recording' ? `<div class="onair-badge">ON AIR</div><b>${esc(nameOf(r, turn))}</b> is recording as ${esc(rolesText(round, turn))}.<p>Shhh! 🤫</p>` : `<b>${esc(nameOf(r, turn))}</b> is up now (${esc(rolesText(round, turn))}).`}
-        <p class="hint">You're voicing <b>${esc(roles)}</b>. ${ahead > 0 ? `You're up after ${ahead} more.` : ''}</p></div>`;
+        <p class="hint">You're voicing <b>${esc(roles)}</b>. ${ahead > 0 ? `You're up after ${ahead} more.` : ''}</p>
+        ${practice(S, round)}${subsToggle(S, round)}</div>`;
     }
     return `<div class="rec-card yourturn"><b>🎙️ Your turn! You're ${esc(roles)}</b>
-      <p>The scene plays with no sound. Do your character's lines when they talk. Improvise as much as you like!</p>
+      <p>${noSound(S, round)} Do your character's lines when they talk. Improvise as much as you like!</p>
+      ${subsToggle(S, round)}
       ${backingToggle}
-      ${btn("I'm ready, start! 🎬", 'rec-arm', { cls: 'primary big' })}</div>`;
+      ${btn("I'm ready, start! 🎬", 'rec-arm', { cls: 'primary big' })}
+      ${practice(S, round)}</div>`;
   }
 
   // Once the group take has been triggered, anyone not in it records their part solo.
   const missed = !!round.goAt;
   return `<div class="rec-card yourturn"><b>🎙️ You're ${esc(roles)}</b>
-    <p>${missed ? 'The group take already started. Record yours on your own. It all gets mixed together!' : "Everyone records at the same moment. The scene plays with no sound. Do your character's lines when they talk."}</p>
+    <p>${missed ? 'The group take already started. Record yours on your own. It all gets mixed together!' : 'Everyone records at the same moment.'} ${noSound(S, round)} Do your character's lines when they talk.</p>
+    ${subsToggle(S, round)}
     ${backingToggle}
-    ${btn(missed ? 'Record my part 🎬' : "I'm ready ✋", 'rec-arm', { cls: 'primary big' })}</div>`;
+    ${btn(missed ? 'Record my part 🎬' : "I'm ready ✋", 'rec-arm', { cls: 'primary big' })}
+    ${practice(S, round)}</div>`;
+}
+
+function noSound(S, round) {
+  return round.clip.source === 'youtube' && S.prefs.subs
+    ? "The scene plays with no sound, but the original subtitles show so you know when people talk."
+    : 'The scene plays with no sound.';
 }
 
 function record(S, d) {
@@ -546,6 +582,7 @@ function record(S, d) {
         ? `<div class="cta host-tools">
             ${together && !round.goAt && anyReady ? btn('Start now with whoever is ready', 'go-now', { cls: 'ghost' }) : ''}
             ${takes ? btn(`🎬 Premiere now (${takes} take${takes > 1 ? 's' : ''})`, 'force-premiere', { cls: 'ghost' }) : ''}
+            ${btn('🗑️ Scrap this scene', 'scrap-scene', { cls: 'link quiet' })}
           </div>`
         : ''
     }`;

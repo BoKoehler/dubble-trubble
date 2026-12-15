@@ -4,7 +4,9 @@
 const SESSION_KEY = 'dt.session';
 const NAME_KEY = 'dt.name';
 
-export const socket = window.io({ transports: ['websocket', 'polling'] });
+// Default transports: starts on HTTP long-polling and upgrades to WebSocket, so it still
+// connects on networks that block WebSockets.
+export const socket = window.io();
 
 let clockOffset = 0;
 export const serverNow = () => Date.now() + clockOffset;
